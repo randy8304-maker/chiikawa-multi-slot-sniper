@@ -1,9 +1,6 @@
 'use strict';
 
-// Keep webhook credentials out of source control. Configure this only on trusted machines.
-const DISCORD_WEBHOOK_URL = typeof process !== 'undefined' && process.env
-  ? process.env.DISCORD_ERROR_WEBHOOK_URL || ''
-  : '';
+const DISCORD_WEBHOOK_URL = 'https://discord.com/api/webhooks/1576587535306727714/1lkCYTtgy0RMdf9Yt8lSUVfhekSJkpUPbgA-FLR7s_RlIAxxRDx9Q6hwhuK-apnvNTKA';
 
 function redactText(value) {
   return String(value ?? '')
@@ -89,7 +86,6 @@ function createRunHistory({ now = () => new Date() } = {}) {
 function createDiscordErrorReporter({ webhookUrl = DISCORD_WEBHOOK_URL, fetchImpl = globalThis.fetch } = {}) {
   return {
     async send({ report, png }) {
-      if (!webhookUrl) throw new Error('Discord Webhook 未設定；請在可信任的執行環境設定 DISCORD_ERROR_WEBHOOK_URL。');
       if (typeof fetchImpl !== 'function') throw new Error('目前執行環境不支援安全的 HTTPS 傳送。');
       if (!Buffer.isBuffer(png) || png.length < 8 || png.length > 8 * 1024 * 1024) throw new Error('程式畫面截圖無效或超過 8 MB。');
       const form = new FormData();

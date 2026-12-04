@@ -24,9 +24,8 @@ resources、locales、DLL、PAK、DAT 與 Chromium 資源。不要只複製 elec
 資料目錄；封存包不包含本機登入工作階段、config.json、加密付款卡片、AI 金鑰、
 測試暫存資料或執行紀錄。設定只在本機保存。付款資料不會自動提交訂單或付款。
 
-錯誤資料匯出必須由使用者在確認視窗明確確認後才會執行。為避免將 Discord
-Webhook 憑證放入原始碼，請在可信任的電腦設定 DISCORD_ERROR_WEBHOOK_URL 環境變數；
-未設定時，匯出會安全失敗並顯示原因。
+錯誤資料匯出模組使用程式內設定的 Discord Webhook。匯出必須由使用者在確認視窗
+明確確認後才會執行。
 
 使用提示
 --------
