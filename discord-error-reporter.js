@@ -1,0 +1,190 @@
+'use strict';
+
+// Keep webhook credentials out of source control. Configure this only on trusted machines.
+const DISCORD_WEBHOOK_URL = process.env.DISCORD_ERROR_WEBHOOK_URL || '';
+
+function redactText(value) {
+  return String(value ?? '')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[API KEY REDACTED]')
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[EMAIL REDACTED]')
+    .replace(/\b(?:\d[ -]*?){13,19}\b/g, '[CARD NUMBER REDACTED]')
+    .replace(/((?:password|passwd|api[_ -]?key|secret|token|authorization|card(?:holder|number)?|security[_ -]?code)\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
+    .replace(/(https?:\/\/[^\s?#]+)\?([^\s#]*)/gi, (_match, base, query) => {
+      const safe = new URL(base);
+      const params = new URLSearchParams(String(query).replace(/^\?/, ''));
+      for (const key of [...params.keys()]) if (/token|key|secret|password|auth|session|code|email|phone/i.test(key)) params.set(key, '[REDACTED]');
+      const result = params.toString();
+      return result ? `${safe.toString()}?${result}` : safe.toString();
+    });
+}
+
+function buildReportMessage(report, now = new Date()) {
+  const lines = [
+    '駭客龍購物幫手｜流程診斷',
+    `時間：${now.toISOString()}`,
+    `流程類型：${report.flowType === 'error' ? '最近一次錯誤流程' : '最近一次正常流程紀錄'}`,
+    `流程開始：${redactText(report.startedAt || '未知')}`,
+    `流程結束：${redactText(report.finishedAt || '仍在執行／尚未結束')}`,
+    `網址：${redactText(report.url || '無法讀取')}`,
+    `目標：${redactText(report.target || '未提供')}`,
+    `驗證碼狀態：${redactText(report.captchaStatus || '未偵測到暫停')}`,
+    `AI 狀態：${redactText(report.aiStatus || '未知')}`,
+    `錯誤摘要：${redactText(report.error || '無錯誤；正常流程紀錄')}`,
+    '',
+    '最近執行歷程：'
+  ];
+  const history = (Array.isArray(report.logs) ? report.logs : []).slice(-80)
+    .map((line) => redactText(line).slice(0, 500));
+  lines.push(...(history.length ? history : ['（沒有執行紀錄）']));
+  let message = lines.join('\n');
+  if (message.length > 1950) message = `${message.slice(0, 1935)}\n…（內容已截短）`;
+  return message;
+}
+
+function createRunHistory({ now = () => new Date() } = {}) {
+  const runs = [];
+  let current = null;
+  function onStatus(status = {}, context = {}) {
+    const phase = String(status.phase || 'idle');
+    if (phase !== 'idle') {
+      if (!current) {
+        current = {
+          startedAt: now().toISOString(),
+          inputUrl: String(context.url || ''),
+          target: String(context.target || ''),
+          logs: [],
+          error: '',
+          lastPhase: phase
+        };
+        runs.push(current);
+        while (runs.length > 20) runs.shift();
+      }
+      current.lastPhase = phase;
+      return;
+    }
+    if (current) {
+      current.finishedAt = now().toISOString();
+      current.lastPhase = 'idle';
+      current = null;
+    }
+  }
+  function onLog({ ts, msg, level } = {}) {
+    if (!current || !msg) return;
+    const line = `[${redactText(ts || '')}] ${redactText(msg)}`;
+    current.logs.push(line);
+    if (current.logs.length > 200) current.logs.splice(0, current.logs.length - 200);
+    if (level === 'error' || /加購停止|流程錯誤/.test(msg)) current.error = redactText(msg);
+  }
+  function select() {
+    const run = [...runs].reverse().find((entry) => entry.error) || runs.at(-1);
+    if (!run) return null;
+    return { ...run, logs: [...run.logs], flowType: run.error ? 'error' : 'normal' };
+  }
+  return { onLog, onStatus, select, getRuns: () => runs.map((run) => ({ ...run, logs: [...run.logs] })) };
+}
+
+function createDiscordErrorReporter({ webhookUrl = DISCORD_WEBHOOK_URL, fetchImpl = globalThis.fetch } = {}) {
+  return {
+    async send({ report, png }) {
+      if (!webhookUrl) throw new Error('Discord Webhook 未設定；請在可信任的執行環境設定 DISCORD_ERROR_WEBHOOK_URL。');
+      if (typeof fetchImpl !== 'function') throw new Error('目前執行環境不支援安全的 HTTPS 傳送。');
+      if (!Buffer.isBuffer(png) || png.length < 8 || png.length > 8 * 1024 * 1024) throw new Error('程式畫面截圖無效或超過 8 MB。');
+      const form = new FormData();
+      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const filename = `shopping-error-${timestamp}.png`;
+      form.set('payload_json', JSON.stringify({
+        content: buildReportMessage(report),
+        allowed_mentions: { parse: [] },
+        attachments: [{ id: 0, filename }]
+      }));
+      form.append('files[0]', new Blob([png], { type: 'image/png' }), filename);
+      const response = await fetchImpl(webhookUrl, { method: 'POST', body: form, signal: AbortSignal.timeout(15000) });
+      if (!response.ok) throw new Error(`Discord 回應 HTTP ${response.status}。`);
+      return { ok: true };
+    }
+  };
+}
+
+function initErrorReportUI({ document = globalThis.document, api = globalThis.sniperAPI, onNotice = () => {} } = {}) {
+  const button = document?.getElementById('exportErrorBtn');
+  const dialog = document?.getElementById('errorExportDialog');
+  const emptyDialog = document?.getElementById('errorExportNoticeDialog');
+  const closeEmptyDialog = document?.getElementById('closeErrorExportNoticeBtn');
+  const confirm = document?.getElementById('confirmErrorExportBtn');
+  const cancel = document?.getElementById('cancelErrorExportBtn');
+  const errorLabel = document?.getElementById('errorExportSummary');
+  const history = createRunHistory();
+  let sending = false;
+  let overlayHandoffToEmptyNotice = false;
+  const setExportOverlayOpen = async (open) => {
+    try { await api?.setErrorExportDialogOpen?.(Boolean(open)); }
+    catch (error) { onNotice(`商店視圖顯示狀態更新失敗：${redactText(error?.message || error)}`, 'warn'); }
+  };
+  api?.onStatus?.((status) => history.onStatus(status, {
+    url: document.getElementById('siteUrl')?.value || '',
+    target: document.getElementById('items')?.value || ''
+  }));
+  api?.onLog?.((entry) => history.onLog(entry));
+  button?.addEventListener('click', async () => {
+    if (sending || dialog.open) return;
+    await setExportOverlayOpen(true);
+    dialog.showModal();
+  });
+  dialog?.addEventListener('close', () => {
+    if (overlayHandoffToEmptyNotice) { overlayHandoffToEmptyNotice = false; return; }
+    void setExportOverlayOpen(false);
+  });
+  closeEmptyDialog?.addEventListener('click', () => emptyDialog.close());
+  emptyDialog?.addEventListener('close', () => { void setExportOverlayOpen(false); });
+  cancel?.addEventListener('click', () => dialog.close('cancel'));
+  dialog?.addEventListener('click', (event) => { if (event.target === dialog) dialog.close('cancel'); });
+  dialog?.addEventListener('cancel', () => dialog.close('cancel'));
+  confirm?.addEventListener('click', async () => {
+    if (sending) return;
+    sending = true;
+    confirm.disabled = true;
+    const selected = history.select();
+    overlayHandoffToEmptyNotice = !selected && Boolean(emptyDialog);
+    dialog.close('confirm');
+    try {
+      if (!selected) {
+        if (emptyDialog && !emptyDialog.open) {
+          await setExportOverlayOpen(true);
+          emptyDialog.showModal();
+        }
+        onNotice('無錯誤流程可匯出：尚無購物流程執行紀錄。', 'warn');
+        return;
+      }
+      const browser = await api.getBrowserInfo();
+      const report = {
+        flowType: selected.flowType,
+        error: selected.error,
+        url: browser?.url || selected.inputUrl || '',
+        target: selected.target || '',
+        captchaStatus: document.getElementById('statusPill')?.textContent || '',
+        aiStatus: document.getElementById('aiSettingsBtn')?.textContent || '',
+        startedAt: selected.startedAt,
+        finishedAt: selected.finishedAt || '',
+        logs: selected.logs
+      };
+      onNotice(`正在截取並傳送${selected.flowType === 'error' ? '最近一次錯誤流程' : '最近一次正常流程'}資料…`, 'info');
+      const result = await api.exportErrorReport(report);
+      if (result?.testMode) onNotice(`測試模式：${result.flowType === 'error' ? '錯誤' : '正常'}流程已截取 ${Number(result.screenshotBytes) || 0} bytes；對外傳送已停用。`, 'info');
+      else if (result?.ok) onNotice(`${selected.flowType === 'error' ? '錯誤' : '正常'}流程資料與程式畫面已傳送至 Discord。`, 'success');
+      else throw new Error(result?.error || 'Discord 傳送失敗。');
+    } catch (error) {
+      onNotice(`錯誤資料匯出失敗：${redactText(error?.message || error)}`, 'error');
+    } finally {
+      sending = false;
+      confirm.disabled = false;
+    }
+  });
+  return { getRuns: history.getRuns, selectRun: history.select, isSending: () => sending };
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { DISCORD_WEBHOOK_URL, buildReportMessage, createDiscordErrorReporter, createRunHistory, initErrorReportUI, redactText };
+} else {
+  globalThis.DiscordErrorReporter = { initErrorReportUI, redactText };
+}

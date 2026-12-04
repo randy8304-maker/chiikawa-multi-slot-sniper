@@ -1,0 +1,21 @@
+{
+  "name": "hackelong-shopping-helper",
+  "version": "3.0.0",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node scripts/log-run.cjs -- node --test retry-policy.test.js product-match.test.js ai-assistant.test.js sound-pack.test.js url-bookmarks.test.js discord-error-reporter.test.js",
+    "test:e2e": "node scripts/log-run.cjs -- node mock-store.e2e.cjs",
+    "check": "node scripts/log-run.cjs -- node scripts/check.cjs"
+  },
+  "dependencies": {
+    "electron": "^33.0.0",
+    "playwright-core": "^1.48.0"
+  },
+  "allowScripts": {
+    "electron@33.4.11": true
+  },
+  "build": {
+    "files": ["**/*", "assets/sounds/anime/*.wav", "sound-pack.js"]
+  }
+}

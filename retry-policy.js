@@ -1,0 +1,57 @@
+'use strict';
+
+const RETRYABLE_CODES = new Set([
+  'TARGET_NOT_FOUND',
+  'RELEASE_NOT_STARTED',
+  'TITLE_NOT_READY',
+  'BUTTON_NOT_READY',
+  'PAGE_NOT_READY',
+  'PAGE_SCRIPT_ERROR',
+  'CART_READ_TIMEOUT'
+]);
+
+const TRANSIENT_NETWORK_ERROR = /ERR_(?:TIMED_OUT|CONNECTION_RESET|CONNECTION_CLOSED|CONNECTION_REFUSED|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED)/i;
+const SOLD_OUT_TEXT = /sold out|売り切れ|売切|品切れ|在庫切れ|在庫なし|售完|缺貨|完売/i;
+const NOT_YET_RELEASED_TEXT = /販売開始前|販売開始まで(?:お待ち|待ち)|発売前|発売開始前|販売前|発売予定|尚未開賣|尚未開售|即將開賣|即將開售|未開放(?:購買|加購)|開賣前|coming soon|not yet available|available soon/i;
+
+function classifyProductAvailability({ isSoldOut = false, buttonText = '', stockText = '', pageText = '' } = {}) {
+  // Sold-out evidence must be scoped to this product's own button/form. The
+  // wider page often contains sold-out sibling variants and must not skip an
+  // available selected variant.
+  if (isSoldOut || SOLD_OUT_TEXT.test(`${buttonText} ${stockText}`)) return 'sold-out';
+  if (NOT_YET_RELEASED_TEXT.test(`${buttonText} ${pageText}`)) return 'not-yet-released';
+  return 'available-or-unknown';
+}
+
+function isRetryableAvailabilityError(error) {
+  if (!error || error.code === 'MANUAL_STOP' || error.code === 'LIMIT_REACHED' || error.code === 'SOLD_OUT') return false;
+  if (Number(error.status) === 429 || RETRYABLE_CODES.has(error.code)) return true;
+  return TRANSIENT_NETWORK_ERROR.test(String(error.message || ''));
+}
+
+function retryDelayMs(error, retryAttempt, rateLimitAttempt) {
+  if (Number(error?.status) === 429) {
+    const exponential = Math.min(300000, 30000 * (2 ** Math.max(0, Math.min(rateLimitAttempt - 1, 4))));
+    return Math.max(Number(error.retryAfterMs) || 0, exponential);
+  }
+  return Math.min(10000, 2000 * (2 ** Math.max(0, Math.min(retryAttempt - 1, 4))));
+}
+
+function shouldReloadAfterRetry(error) {
+  if (!error) return false;
+  // A missing/disabled add button is usually a client-rendering race. Keep the
+  // same product document alive so late DOM hydration and consent state persist.
+  if (error.code === 'BUTTON_NOT_READY') return false;
+  return Number(error.status) === 429 || RETRYABLE_CODES.has(error.code) || TRANSIENT_NETWORK_ERROR.test(String(error.message || ''));
+}
+
+function verificationPollDelayMs(attempt) {
+  // The first cart read is immediate; if Shopify has not committed the cart
+  // yet, do one short follow-up and then stay at 250 ms before backing off.
+  // This keeps normal purchases responsive without creating a tight request loop.
+  if (attempt <= 1) return 175;
+  if (attempt <= 4) return 250;
+  return Math.min(1500, 500 * (2 ** Math.min(attempt - 5, 2)));
+}
+
+module.exports = { classifyProductAvailability, isRetryableAvailabilityError, retryDelayMs, shouldReloadAfterRetry, verificationPollDelayMs };

@@ -1,0 +1,1137 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <title>駭客龍購物幫手</title>
+  <style>
+    :root {
+      --bg: #090d16;
+      --panel: #111827;
+      --card: #0b1120;
+      --border: #1f2937;
+      --text: #f9fafb;
+      --muted: #9ca3af;
+      --cyan: #22d3ee;
+      --pink: #f472b6;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --console-width: 42%;
+      --console-height: 52%;
+      --input-height: 48%;
+    }
+    * { box-sizing: border-box; font-family: "Segoe UI", "Microsoft JhengHei", sans-serif; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      position:relative;
+      z-index:10;
+      padding: 9px 20px;
+      background: #111827;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .brand-area { min-width:0; flex:1; position:relative; }
+    header h1 { margin: 0; font-size: 16px; }
+    header .sub { font-size: 12px; color: var(--muted); }
+    .settings-toolbar { display:flex; flex-wrap:wrap; gap:8px; margin-top:7px; }
+    .settings-toolbar button { background:#1f2937; color:#e2e8f0; border:1px solid #334155; padding:5px 9px; font-size:11px; white-space:nowrap; }
+    .settings-toolbar button:hover, .settings-toolbar button[aria-expanded="true"] { border-color:var(--cyan); color:#fff; }
+    #aiSettingsBtn.enabled { color:var(--green); border-color:#34d39966; background:#34d3991a; }
+    #soundToggleBtn.enabled { color:var(--green); border-color:#34d39966; background:#34d3991a; }
+    .sound-popover { left:0; width:min(410px, calc(42vw - 24px)); max-height:calc(100vh - 150px); overflow:auto; }
+    .sound-popover[hidden] { display:none !important; }
+    .sound-volume-row { display:flex; align-items:center; gap:9px; }
+    .sound-volume-row input[type=range] { flex:1; min-width:100px; }
+    .toolbar-badge { margin-left:5px; padding:2px 6px; border-radius:999px; background:#090d16; color:var(--muted); font-size:10px; }
+    .toolbar-badge.enabled { color:var(--green); background:#34d3991a; }
+    .settings-popover { position:absolute; left:0; top:calc(100% + 8px); width:min(410px, calc(42vw - 24px)); max-height:calc(100vh - 150px); overflow:auto; z-index:1000; padding:9px; border:1px solid #334155; border-radius:12px; background:#0d1523; box-shadow:0 18px 48px #000b; }
+    .settings-popover[hidden] { display:none !important; }
+    .url-field-wrap { position:relative; }
+    .url-label-row { display:flex; justify-content:space-between; align-items:center; }
+    .url-label-row label { margin-bottom:4px; }
+    .url-bookmark-toggle { padding:3px 8px; font-size:11px; background:#1f2937; color:#e2e8f0; border:1px solid #334155; }
+    .url-bookmark-menu { position:absolute; z-index:30; top:26px; left:0; right:16px; box-sizing:border-box; width:auto; max-width:calc(100% - 16px); max-height:min(340px,calc(100vh - 170px)); display:flex; flex-direction:column; overflow:hidden; padding:8px; background:#0d1523; border:1px solid #334155; border-radius:10px; box-shadow:0 16px 40px #000b; }
+    .url-bookmark-menu[hidden] { display:none !important; }
+    #urlBookmarksList { flex:0 1 auto; min-height:0; max-height:min(190px,calc(100vh - 320px)); overflow:auto; overscroll-behavior:contain; padding:1px 5px 4px 1px; scrollbar-gutter:stable; }
+    .url-bookmark-row { display:flex; align-items:stretch; gap:8px; margin:0 0 5px; width:100%; box-sizing:border-box; }
+    .url-bookmark-select { flex:1 1 0; min-width:0; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:#111827; color:var(--text); border:1px solid #334155; }
+    .url-bookmark-delete { flex:0 0 auto; min-width:52px; padding:6px 8px; box-sizing:border-box; white-space:nowrap; background:#1f2937; color:var(--red); border:1px solid #334155; }
+    .url-bookmark-empty { padding:8px; color:var(--muted); font-size:12px; }
+    .url-bookmark-add-form { display:grid; grid-template-columns:1fr; gap:6px; border-top:1px solid #334155; margin-top:6px; padding-top:8px; }
+    .url-bookmark-add-form[hidden] { display:none; }
+    .url-bookmark-open-add { flex:0 0 auto; width:100%; max-width:100%; box-sizing:border-box; margin-top:4px; background:#1f2937; color:var(--cyan); border:1px solid #334155; }
+    .url-bookmark-add-form button { justify-self:end; background:#1f2937; color:var(--cyan); border:1px solid #334155; }
+    .header-actions { display:flex; align-items:center; gap:12px; }
+    .metrics { display: flex; align-items: center; gap: 10px; font-size: 12px; }
+    .help-button { background:#1f2937; color:#dbeafe; border:1px solid #334155; padding:7px 11px; font-size:12px; white-space:nowrap; }
+    .help-button:hover { border-color:var(--cyan); color:#fff; }
+    .metric-box {
+      background: #090d16;
+      border: 1px solid var(--border);
+      padding: 5px 10px;
+      border-radius: 8px;
+    }
+    .metric-box strong { color: var(--cyan); font-size: 14px; margin-left: 4px; }
+    .pill {
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-weight: 700;
+      background: #1f2937;
+    }
+    .pill.waiting { background: rgba(251, 191, 36, 0.2); color: var(--amber); }
+    .pill.waiting-availability, .pill.waiting-manual, .pill.waiting-queue, .pill.waiting-captcha { background: rgba(251, 191, 36, 0.2); color: var(--amber); }
+    .pill.ai-rescue { background: rgba(34, 211, 238, 0.18); color: var(--cyan); }
+    .pill.ai-degraded { background: rgba(251, 191, 36, 0.2); color: var(--amber); }
+    .pill.running { background: rgba(52, 211, 153, 0.2); color: var(--green); }
+
+    .browser-toggle { background:#1f2937; color:#e2e8f0; border:1px solid #334155; padding:7px 10px; font-size:12px; white-space:nowrap; }
+    .browser-toggle:hover { border-color:var(--cyan); }
+    kbd { display:inline-block; margin-left:5px; padding:1px 4px; border:1px solid #64748b; border-radius:4px; color:#e2e8f0; font:10px Consolas,monospace; }
+    .main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(360px, var(--console-width)) 9px minmax(300px, 1fr);
+      gap: 0;
+      padding: 12px 14px;
+      overflow: hidden;
+    }
+    .browser-collapsed .main { grid-template-columns:minmax(0,1fr) 0 0; gap:0; }
+    .stacked-layout .main { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(220px,var(--console-height)) 9px minmax(220px,1fr); }
+    .stacked-layout.browser-collapsed .main { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) 0 0; }
+    .stacked-layout #horizontalSplitter { width:auto; height:9px; cursor:row-resize; }
+    .stacked-layout #horizontalSplitter::after { width:42px; height:3px; left:calc(50% - 21px); top:3px; }
+    .stacked-layout #horizontalSplitter[aria-orientation="horizontal"] { cursor:row-resize; }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      overflow: hidden;
+    }
+    .main > .panel:first-child { overflow: hidden; }
+    .control-panel { min-width:0; }
+    .control-scroll { flex:0 1 var(--input-height); min-height:100px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding-right:3px; }
+    .activity-panel { min-height:120px; flex:1; display:flex; min-width:0; flex-direction:column; gap:7px; border-top:1px solid #263348; padding-top:8px; }
+    .activity-panel .logs { min-height:0; }
+    .action-bar { flex:0 0 auto; }
+    .activity-panel .slots-grid { max-height:28%; min-height:50px; }
+    #shopPane { min-width:0; min-height:0; overflow:hidden; border:1px solid #283347; border-radius:12px; background:#f8fafc; position:relative; display:flex; flex-direction:column; container-type:inline-size; }
+    #shopToolbar { flex:0 0 42px; height:42px; min-width:0; display:flex; align-items:center; gap:5px; padding:4px 8px; box-sizing:border-box; background:#f1f3f4; color:#202124; border-bottom:1px solid #dadce0; font:13px "Segoe UI",sans-serif; z-index:2; }
+    #shopToolbar button { flex:0 0 auto; min-width:32px; height:32px; padding:0 9px; border:1px solid transparent; border-radius:8px; background:transparent; color:#5f6368; cursor:pointer; font:500 14px "Segoe UI",sans-serif; }
+    #shopToolbar button:hover:not(:disabled) { background:#e3e6e8; }
+    #shopToolbar button:disabled { opacity:.4; cursor:default; }
+    #shopToolbar #shopAddress { flex:1 1 auto; min-width:40px; height:32px; box-sizing:border-box; border:1px solid #dadce0; border-radius:18px; padding:0 13px; color:#202124; background:white; outline:none; }
+    #shopToolbar #shopAddress:focus { border-color:#1a73e8; box-shadow:0 0 0 1px #1a73e8; }
+    #shopToolbar #shopGoBtn { border-color:#dadce0; background:#fff; color:#3c4043; }
+    #shopToolbar #shopZoomBtn { font-size:12px; min-width:45px; }
+    #shopToolbar #shopBookmarkBtn { font-size:20px; }
+    #shopToolbar #shopBookmarkBtn.saved { color:#f9ab00; }
+    #shopToolPanel { flex:0 0 auto; max-height:min(42vh,300px); overflow:auto; background:#fff; color:#202124; border-bottom:1px solid #dadce0; box-shadow:0 2px 6px #20212418; font:13px "Segoe UI",sans-serif; z-index:2; }
+    #shopToolPanel[hidden] { display:none; }
+    .shop-zoom-panel { display:flex; align-items:center; gap:8px; padding:9px 12px; }
+    .shop-zoom-value { min-width:48px; text-align:center; font-weight:600; font-variant-numeric:tabular-nums; }
+    .shop-zoom-panel button { border:1px solid #dadce0; border-radius:7px; background:#fff; color:#3c4043; min-width:34px; height:29px; cursor:pointer; }
+    .shop-zoom-panel #shopZoomReset { margin-left:auto; padding:0 10px; }
+    .shop-bookmarks-panel { padding:7px; }
+    .shop-bookmark-row { display:flex; align-items:center; gap:6px; min-width:0; padding:3px; border-radius:7px; }
+    .shop-bookmark-row:hover { background:#f1f3f4; }
+    .shop-bookmark-link { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#202124; text-decoration:none; padding:7px 5px; }
+    .shop-bookmark-remove { border:0!important; width:30px; min-width:30px!important; border-radius:50%!important; }
+    .shop-bookmark-empty { color:#5f6368; padding:10px; }
+    #shopViewport { flex:1 1 auto; min-width:0; min-height:0; overflow:hidden; background:#f8fafc; }
+    @container (max-width:420px) {
+      #shopToolbar { gap:1px; padding:3px; }
+      #shopToolbar button { min-width:27px; padding:0 4px; }
+      #shopToolbar #shopAddress { min-width:24px; padding:0 8px; }
+      #shopToolbar #shopGoBtn { min-width:34px; }
+      #shopToolbar #shopZoomBtn { min-width:36px; }
+      #shopToolbar #shopBookmarkBtn { min-width:27px; }
+      #shopToolbar #shopBookmarksBtn { min-width:40px; }
+    }
+    .browser-collapsed #shopPane { display:none; }
+    .field { display: flex; flex-direction: column; gap: 4px; min-width:0; }
+    .keyword-field { flex:1 1 0; min-height:120px; }
+    .feature-box { padding: 8px; border: 1px solid #29364a; border-radius: 9px; background: linear-gradient(145deg,#0e1727,#0c1320); display: flex; flex-direction: column; gap: 6px; }
+    .feature-head { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+    .feature-head label { color:var(--text); }
+    .feature-note { color:#aebbd0; font-size:10.5px; line-height:1.35; }
+    .feature-note.card-feedback-success { color:var(--green); }
+    .feature-note.card-feedback-error { color:var(--red); }
+    .timer-fields { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+    .timer-fields[hidden] { display:none; }
+    .timer-fields input { width:100%; }
+    .feature-toggle { background:#1f2937; color:var(--muted); border:1px solid var(--border); padding:6px 10px; font-size:11px; }
+    .feature-toggle.enabled { color:var(--green); border-color:#34d39966; background:#34d3991a; }
+    .grid-2 { display: grid; grid-template-columns: 1.35fr 0.65fr; gap: 8px; }
+    label { font-size: 12px; color: var(--muted); font-weight: 600; }
+    input, textarea, select {
+      background: #090d16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text);
+      padding: 7px 9px;
+      font-size: 12.5px;
+      outline: none;
+    }
+    input:focus, textarea:focus, select:focus { border-color: var(--cyan); }
+    #cardNumber { -webkit-text-security: disc; }
+    textarea { resize: none; line-height: 1.4; }
+
+    .btn-row { display: flex; gap: 8px; margin-top: 2px; }
+    .action-bar { position:relative; z-index:2; margin:0 -12px -12px; padding:10px 12px 12px; background:linear-gradient(180deg,rgba(17,24,39,.88),var(--panel) 22%); border-top:1px solid #273449; }
+    .action-bar button { min-width:0; padding:9px 8px; font-size:12px; white-space:nowrap; }
+    #openShopBtn { flex:1.05; }
+    #startBtn { flex:1.45; }
+    #stopBtn { flex:0 0 82px; width:82px; min-width:82px; display:inline-flex; flex-wrap:nowrap; align-items:center; justify-content:center; gap:2px; white-space:nowrap; overflow:hidden; }
+    #stopBtn kbd { margin:0; flex:0 0 auto; white-space:nowrap; line-height:1.2; }
+    .splitter { position:relative; z-index:5; touch-action:none; user-select:none; }
+    .splitter-horizontal { width:9px; cursor:col-resize; }
+    .splitter-vertical { height:9px; flex:0 0 9px; cursor:row-resize; }
+    .splitter::after { content:""; position:absolute; border-radius:99px; background:#334155; transition:background .12s, box-shadow .12s; }
+    .splitter-horizontal::after { width:3px; height:42px; left:3px; top:calc(50% - 21px); }
+    .splitter-vertical::after { height:3px; width:42px; top:3px; left:calc(50% - 21px); }
+    .splitter:hover::after, .splitter:focus-visible::after, .splitter.dragging::after { background:var(--cyan); box-shadow:0 0 10px #22d3ee88; }
+    .browser-collapsed #horizontalSplitter { visibility:hidden; pointer-events:none; }
+    #items { flex:1 1 auto; width:100%; min-height:66px; box-sizing:border-box; }
+    dialog { width:min(620px,calc(100vw - 32px)); max-height:calc(100vh - 40px); padding:0; border:1px solid #334155; border-radius:14px; color:var(--text); background:#111827; box-shadow:0 20px 70px #000a; }
+    dialog::backdrop { background:#020617bb; backdrop-filter:blur(3px); }
+    .dialog-head { display:flex; justify-content:space-between; align-items:center; padding:16px 18px; border-bottom:1px solid var(--border); }
+    .dialog-head h2 { margin:0; font-size:16px; }
+    .dialog-close { background:transparent; color:var(--muted); font-size:20px; padding:2px 8px; }
+    .dialog-content { padding:16px 20px 20px; overflow:auto; max-height:calc(100vh - 110px); color:#d1d9e6; font-size:13px; line-height:1.65; }
+    .dialog-content h3 { margin:14px 0 4px; color:#fff; font-size:13px; }
+    .dialog-content p { margin:4px 0; }
+    .flow-figure { margin:12px 0 0; padding:10px; border:1px solid #29364a; border-radius:10px; background:#0b1120; }
+    .flow-figure img { display:block; width:100%; height:auto; max-height:none; border-radius:6px; }
+    .flow-figure figcaption { margin-top:7px; color:var(--muted); font-size:11px; }
+    @media (max-width: 1200px) { .main { grid-template-columns:minmax(330px,var(--console-width)) 9px minmax(260px,1fr); gap:0; padding:9px; } .browser-collapsed .main { grid-template-columns:minmax(0,1fr) 0 0; } .header-actions { gap:6px; } .metrics { gap:5px; } .metric-box { padding:5px 7px; } header { padding:9px 12px; } .settings-popover { width:min(410px, calc(48vw - 20px)); } }
+    button {
+      border: none;
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .start { flex: 1; background: var(--cyan); color: #090d16; }
+    .stop { background: #1f2937; color: var(--red); border: 1px solid rgba(248, 113, 113, 0.35); }
+
+    .slots-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 10px;
+      max-height: 52%;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .slot-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .slot-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700; }
+    .st-badge {
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      background: #1f2937;
+      color: var(--muted);
+    }
+    .st-已加購, .st-已開啟購物車, .st-已開啟結帳頁, .st-購物車已核對, .st-核對完成 { background: rgba(52, 211, 153, 0.2); color: var(--green); }
+    .st-搜尋商品, .st-加入購物車 { background: rgba(34, 211, 238, 0.16); color: var(--cyan); }
+    .st-售完跳過 { background: rgba(251, 191, 36, 0.18); color: var(--amber); }
+    .st-購物車待手動結帳, .st-結帳頁待確認, .st-結帳需登入, .st-沒有可購買商品 { background: rgba(251, 191, 36, 0.18); color: var(--amber); }
+    .st-等待可購買, .st-等待補貨, .st-限流退避, .st-等待手動選款, .st-等待手動同意 { background: rgba(251, 191, 36, 0.18); color: var(--amber); }
+    .st-限流停止, .st-已達商店上限, .st-失敗 { background: rgba(248, 113, 113, 0.2); color: var(--red); }
+    .st-手動停止 { background: #1f2937; color: var(--muted); }
+
+    .slot-item { font-size: 12px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .slot-meta { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+
+    .logs {
+      flex: 1;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      overflow-y: auto;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.48;
+    }
+    .settings-toolbar .error-export-button { flex:0 0 auto; background:#7f1d1d; border:1px solid #f87171; color:#fff; padding:5px 9px; font-size:11px; box-shadow:none; }
+    .settings-toolbar .error-export-button:hover { border-color:#fca5a5; color:#fff; background:#991b1b; }
+    .error-export-button[hidden] { display:none !important; }
+    #errorExportDialog { width:min(460px,calc(100vw - 32px)); max-height:calc(100vh - 40px); padding:0; border:1px solid #475569; border-radius:14px; color:var(--text); background:#111827; box-shadow:0 24px 70px #000c; }
+    #errorExportDialog::backdrop { background:#020617bb; backdrop-filter:blur(3px); }
+    .error-export-content { padding:20px; }
+    .error-export-content h2 { margin:0 0 12px; font-size:17px; }
+    .error-export-content p { margin:8px 0; color:#cbd5e1; font-size:13px; line-height:1.55; }
+    .error-export-actions { display:flex; justify-content:flex-end; gap:9px; margin-top:18px; }
+    .error-export-actions button { min-width:88px; }
+    .log-success { color: var(--green); }
+    .log-warn { color: var(--amber); }
+    .log-error { color: var(--red); }
+    .ts { color: #6b7280; margin-right: 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand-area">
+      <h1>駭客龍購物幫手</h1>
+      <div class="sub">啟動商品購物流程 ・ 定時開始 ・ 結帳由你完成 ・ 作者：Harrison</div>
+      <div class="settings-toolbar" id="settingsToolbar">
+        <button id="timerSettingsBtn" type="button" aria-expanded="false" aria-controls="timerPopover">定時設定 <span id="timerBadge" class="toolbar-badge">關閉</span></button>
+        <button id="cardSettingsBtn" type="button" aria-expanded="false" aria-controls="cardPopover">付款卡片 <span id="cardBadge" class="toolbar-badge">未保存</span></button>
+        <button id="aiSettingsBtn" type="button" aria-expanded="false" aria-controls="aiPopover">AI 輔助：關</button>
+        <button id="soundToggleBtn" type="button" aria-expanded="false" aria-controls="soundPopover">語音提示：關</button>
+        <button id="exportErrorBtn" class="error-export-button" type="button">匯出錯誤資料</button>
+      </div>
+      <div id="soundPopover" class="settings-popover sound-popover" role="region" aria-label="語音提示設定" hidden>
+        <div class="feature-box">
+          <div class="feature-head"><label>語音提示設定</label><button id="soundEnabledToggle" class="feature-toggle" type="button" aria-pressed="false">語音提示：關閉</button></div>
+          <div class="sound-volume-row"><label for="soundVolume">音量 <span id="soundVolumeValue">80%</span></label><input id="soundVolume" type="range" min="0" max="100" value="80" /><button id="soundPreviewBtn" type="button">試聽</button></div>
+        </div>
+      </div>
+      <div id="timerPopover" class="settings-popover" role="region" aria-label="定時設定" hidden>
+        <div class="feature-box">
+          <div class="feature-head">
+            <label for="timerToggle">定時開始</label>
+            <button id="timerToggle" class="feature-toggle" type="button" aria-pressed="false">定時功能：關閉</button>
+          </div>
+          <div id="timerFields" class="timer-fields" hidden>
+            <div class="field"><label for="runDate">日期</label><input id="runDate" type="date" disabled></div>
+            <div class="field"><label for="runTime">時間（時：分：秒）</label><input id="runTime" type="time" step="1" disabled></div>
+          </div>
+          <div class="feature-note">使用電腦本地時間。到點開始；暫不可買時會控速重試，排隊期間不重整。需要手動操作時會等待你處理。</div>
+        </div>
+      </div>
+      <div id="cardPopover" class="settings-popover" role="region" aria-label="付款卡片設定" hidden>
+        <div class="feature-box">
+          <div class="feature-head">
+            <label for="cardNumber">付款卡片（僅此電腦加密保存）</label>
+            <span id="cardSavedStatus" class="feature-note" role="status" aria-live="polite">尚未保存</span>
+          </div>
+          <div class="field"><label for="cardNumber">卡號</label><input id="cardNumber" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" tabindex="0" placeholder="輸入卡號以新增或更新" /></div>
+          <div class="timer-fields" style="display:grid">
+            <div class="field"><label for="cardExpiry">有效期限（MM/YY）</label><input id="cardExpiry" type="text" autocomplete="off" placeholder="MM/YY" /></div>
+            <div class="field"><label for="cardholder">卡片名義人</label><input id="cardholder" type="text" autocomplete="off" placeholder="卡片上的姓名" /></div>
+          </div>
+          <div class="btn-row">
+            <button id="saveCardBtn" type="button" class="start">加密保存卡片資料</button>
+            <button id="clearCardBtn" type="button" class="stop">刪除</button>
+          </div>
+          <div class="feature-note">僅本機加密保存卡號、效期與名義人；安全碼不保存。結帳頁不會自動付款，可隨時刪除資料。</div>
+        </div>
+      </div>
+      <div id="aiPopover" class="settings-popover" role="region" aria-label="AI 輔助設定" hidden>
+        <div class="feature-box">
+          <div class="feature-head"><label for="aiEnabledToggle">AI 輔助（僅卡住時最多嘗試一次）</label><button id="aiEnabledToggle" class="feature-toggle" type="button" aria-pressed="false">AI 輔助：關閉</button></div>
+          <div class="field"><label for="aiApiKey">API Key（本機加密保存；留白保留已保存 Key）</label><input id="aiApiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="輸入 API Key" /></div>
+          <div id="aiSavedStatus" class="feature-note" role="status" aria-live="polite">AI 設定尚未載入</div>
+          <details class="ai-advanced"><summary>進階設定（模型／API 端點；留白依 Key 自動判斷）</summary><div class="grid-2"><div class="field"><label for="aiModel">模型（選填）</label><input id="aiModel" type="text" placeholder="自動判斷" autocomplete="off" /></div><div class="field"><label for="aiEndpoint">API 端點（選填）</label><input id="aiEndpoint" type="url" placeholder="自動判斷" autocomplete="off" /></div></div></details>
+          <div class="btn-row"><button id="saveAiBtn" class="start" type="button">加密保存 AI 設定</button><button id="clearAiBtn" class="stop" type="button">刪除</button></div>
+          <div class="feature-note">只傳送商品關鍵字與去識別化的商品卡片文字；不會傳送帳密、付款卡號、安全碼、購物車或驗證碼內容。AI 只提供候選建議，原商品頁仍須通過名稱、款式、庫存檢查；逾時／錯誤會回到原流程。</div>
+        </div>
+      </div>
+    </div>
+      <div class="header-actions">
+      <button id="layoutToggleBtn" type="button" title="切換控制台與商店瀏覽器佈局">佈局：左右</button>
+      <button id="browserToggleBtn" class="browser-toggle" type="button" title="收合或展開商店瀏覽器（F10）">收合瀏覽器 <kbd>F10</kbd></button>
+      <button id="helpBtn" class="help-button" type="button" aria-haspopup="dialog">使用說明</button>
+      <div class="metrics">
+      <div class="metric-box">待處理商品<strong id="remQty">0</strong></div>
+      <div class="metric-box">已加購商品<strong id="doneSlots">0</strong></div>
+      <div id="statusPill" class="pill">待命中</div>
+      </div>
+    </div>
+  </header>
+
+  <dialog id="helpDialog" aria-labelledby="helpTitle">
+    <div class="dialog-head"><h2 id="helpTitle">使用說明</h2><button id="closeHelpBtn" class="dialog-close" type="button" aria-label="關閉">×</button></div>
+    <div class="dialog-content">
+      <h3>基本操作</h3><p>輸入商品／系列頁網址、每款數量與商品關鍵字（每行一款），按「啟動購物流程」開始。程式會核對商品名稱、可購狀態及商店限購數量；售完或找不到的商品會略過並繼續處理其他目標。</p>
+      <h3>排隊、未開賣與限流</h3><p>遇到商店排隊頁時，程式會保留目前頁面並等待商店放行，不會自行重新整理；啟用定時功能時，尚未開賣的商品會依控速策略重試，未啟用定時則略過。HTTP 429 會依 Retry-After 退避。你可隨時按「停止」取消等待。</p>
+      <h3>同意與結帳</h3><p>可辨識的商品注意事項與購物車條款會自動勾選。完成加購與購物車數量核對後，程式會開啟結帳頁供你檢查；不會送出訂單或付款。需要登入、選款或遇到無法辨識的商店欄位時，請在商店視窗手動處理。</p>
+      <h3>付款卡片</h3><p>卡號、有效期限與名義人只在本機以 Windows 使用者加密保存；安全碼不保存。僅在結帳頁嘗試填入可辨識欄位，請自行核對資料並手動輸入安全碼。可隨時刪除已保存資料。</p>
+      <h3>支援範圍</h3><p>已針對 Chiikawa Market、口袋商店、もぐもぐ本舖、ナガノマーケット及一般 Shopify 商品頁提供流程辨識。網站版面或排隊規則改變時，可能需要你手動登入或完成頁面操作。</p>
+      <h3>購物流程圖</h3><p>流程圖整理了設定目標、等待開賣、商品比對、購物車核對與驗證碼暫停的處理順序。抵達結帳頁後由你自行檢查。</p>
+      <figure class="flow-figure"><img src="assets/shopping-flow.png" alt="駭客龍購物幫手購物流程圖" /><figcaption>購物流程圖（可在此說明視窗內捲動查看）</figcaption></figure>
+    </div>
+  </dialog>
+
+  <dialog id="errorExportDialog" aria-labelledby="errorExportTitle">
+    <div class="error-export-content">
+      <h2 id="errorExportTitle">匯出錯誤資料</h2>
+      <p>確定要匯出最近流程資料嗎？優先選最近一次錯誤流程；若沒有錯誤流程則選最近一次正常流程。尚無流程紀錄時不會傳送。</p>
+      <p>確認後會將執行紀錄與目前程式畫面截圖傳送至 Discord。截圖會遮住程式中的卡片／API Key 欄位及商店頁表單欄位；第三方 iframe 或以一般文字顯示的個人資料仍可能可見，請先檢查畫面。</p>
+      <div class="error-export-actions"><button id="cancelErrorExportBtn" type="button">取消</button><button id="confirmErrorExportBtn" class="stop" type="button">確認</button></div>
+    </div>
+  </dialog>
+  <dialog id="errorExportNoticeDialog" aria-labelledby="errorExportNoticeTitle">
+    <div class="error-export-content"><h2 id="errorExportNoticeTitle">無流程紀錄</h2><p>無錯誤流程可匯出：尚無購物流程執行紀錄。</p><div class="error-export-actions"><button id="closeErrorExportNoticeBtn" type="button">關閉</button></div></div>
+  </dialog>
+
+  <div class="main" id="mainLayout">
+    <div class="panel control-panel">
+      <div class="control-scroll">
+      <div class="field url-field-wrap" id="urlBookmarks">
+        <div class="url-label-row"><label for="siteUrl">網站商品／系列頁網址</label><button id="urlBookmarksToggle" class="url-bookmark-toggle" type="button" aria-expanded="false" aria-controls="urlBookmarksMenu">☆ 最愛</button></div>
+        <input id="siteUrl" type="url" value="https://chiikawamogumogu.shop/collections/all" placeholder="https://example.com/collections/all" />
+        <div id="urlBookmarksMenu" class="url-bookmark-menu" hidden><div id="urlBookmarksList"></div><button id="urlBookmarkOpenAdd" class="url-bookmark-open-add" type="button">＋ 新增書籤</button><div id="urlBookmarkAddForm" class="url-bookmark-add-form" hidden><input id="urlBookmarkName" type="text" maxlength="60" placeholder="自訂書籤名稱" /><input id="urlBookmarkUrl" type="url" placeholder="網址（預填目前網址）" /><button id="urlBookmarkAdd" type="button">儲存書籤</button></div></div>
+      </div>
+      <div class="field">
+        <label>每個符合商品加入數量（依商店單筆上限自動調整）</label>
+        <input id="targetQty" type="number" min="1" step="1" value="1" />
+      </div>
+
+      <div class="field keyword-field">
+        <label>商品關鍵字（每行一個；程式會先核對商品名稱再加購）</label>
+        <textarea id="items" rows="3">舞妓さん
+だるま
+マスコット</textarea>
+      </div>
+      </div>
+      <div id="verticalSplitter" class="splitter splitter-vertical" role="separator" aria-orientation="horizontal" aria-label="調整左側輸入區與執行紀錄高度" tabindex="0" title="拖曳調整上下區域；方向鍵微調"></div>
+      <div class="activity-panel">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <label>目前目標商品（名稱核對 / 耗時 / 狀態）</label>
+          <button id="clearLog" style="background:transparent; color:var(--muted); padding:2px 6px; font-size:12px;">清除紀錄</button>
+        </div>
+        <div id="slotsGrid" class="slots-grid"></div>
+        <label id="liveLogsLabel">即時執行紀錄</label>
+        <div id="logs" class="logs"></div>
+      </div>
+      <div class="btn-row action-bar" id="actionBar">
+        <button id="openShopBtn" class="stop">開啟商店／登入</button>
+        <button id="startBtn" class="start">啟動購物流程 <kbd>F8</kbd></button>
+        <button id="stopBtn" class="stop" disabled>停止 <kbd>F9</kbd></button>
+      </div>
+    </div>
+    <div id="horizontalSplitter" class="splitter splitter-horizontal" role="separator" aria-orientation="vertical" aria-label="調整控制台與商店瀏覽器寬度" tabindex="0" title="拖曳調整左右寬度；方向鍵微調"></div>
+    <div id="shopPane" aria-label="商店瀏覽器區域">
+      <div id="shopToolbar" role="toolbar" aria-label="商店瀏覽器控制列">
+        <button id="shopBackBtn" type="button" title="上一頁" aria-label="上一頁" disabled>←</button>
+        <button id="shopForwardBtn" type="button" title="下一頁" aria-label="下一頁" disabled>→</button>
+        <button id="shopReloadBtn" type="button" title="重新整理" aria-label="重新整理">⟳</button>
+        <input id="shopAddress" type="text" title="目前網址" aria-label="目前網址" spellcheck="false" placeholder="輸入商店網址">
+        <button id="shopGoBtn" type="button">前往</button>
+        <button id="shopZoomBtn" type="button" title="網頁縮放" aria-label="網頁縮放">⌕</button>
+        <button id="shopBookmarkBtn" type="button" title="加入／移除目前頁面的書籤" aria-label="加入書籤">☆</button>
+        <button id="shopBookmarksBtn" type="button" title="顯示書籤" aria-expanded="false">書籤</button>
+      </div>
+      <div id="shopToolPanel" hidden></div>
+      <div id="shopViewport" aria-label="商店網頁內容"></div>
+    </div>
+  </div>
+  <script src="sound-pack.js"></script>
+  <script src="url-bookmarks.js"></script>
+  <script src="discord-error-reporter.js"></script>
+  <script>
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const openShopBtn = document.getElementById('openShopBtn');
+    const slotsGrid = document.getElementById('slotsGrid');
+    const logsEl = document.getElementById('logs');
+    const errorExportUI = window.DiscordErrorReporter?.initErrorReportUI({ onNotice: (message, level) => {
+      const row = document.createElement('div'); row.className = `log-${level}`; row.textContent = `[診斷匯出] ${message}`; logsEl.appendChild(row); logsEl.scrollTop = logsEl.scrollHeight;
+    } });
+    const statusPill = document.getElementById('statusPill');
+    const remQtyEl = document.getElementById('remQty');
+    const doneSlotsEl = document.getElementById('doneSlots');
+    const urlBookmarks = window.UrlBookmarks?.createUrlBookmarks();
+    const browserToggleBtn = document.getElementById('browserToggleBtn');
+    const helpDialog = document.getElementById('helpDialog');
+    document.getElementById('helpBtn').addEventListener('click', async () => {
+      await window.sniperAPI.setHelpDialogOpen(true);
+      helpDialog.showModal();
+    });
+    document.getElementById('closeHelpBtn').addEventListener('click', () => helpDialog.close());
+    helpDialog.addEventListener('click', (event) => { if (event.target === helpDialog) helpDialog.close(); });
+    helpDialog.addEventListener('close', () => { window.sniperAPI.setHelpDialogOpen(false); });
+    const timerToggle = document.getElementById('timerToggle');
+    const timerFields = document.getElementById('timerFields');
+    const runDate = document.getElementById('runDate');
+    const runTime = document.getElementById('runTime');
+    const LAST_INPUTS_KEY = 'chiikawa-sniper-last-inputs-v1';
+    const TIMER_SETTINGS_KEY = 'chiikawa-sniper-timer-settings-v1';
+    const timerSettingsBtn = document.getElementById('timerSettingsBtn');
+    const cardSettingsBtn = document.getElementById('cardSettingsBtn');
+    const aiSettingsBtn = document.getElementById('aiSettingsBtn');
+    function soundNotice(message) { const div = document.createElement('div'); div.className = 'log-warn'; div.textContent = `[音效] ${message}`; logsEl.appendChild(div); logsEl.scrollTop = logsEl.scrollHeight; }
+    const soundPack = window.SoundPack?.createSoundPack({ basePath: new URL('./assets/sounds/anime/', location.href).toString(), onNotice: soundNotice });
+    const soundToggleBtn = document.getElementById('soundToggleBtn');
+    const soundPopover = document.getElementById('soundPopover');
+    const soundVolume = document.getElementById('soundVolume');
+    const soundVolumeValue = document.getElementById('soundVolumeValue');
+    const soundEnabledToggle = document.getElementById('soundEnabledToggle');
+    function updateSoundToggle() { const on = soundPack?.isEnabled() || false; soundToggleBtn.textContent = `語音提示：${on ? '開' : '關'}`; soundToggleBtn.classList.toggle('enabled', on); soundEnabledToggle.textContent = `語音提示：${on ? '開啟' : '關閉'}`; soundEnabledToggle.classList.toggle('enabled', on); soundEnabledToggle.setAttribute('aria-pressed', String(on)); }
+    try { soundPack?.setEnabled(localStorage.getItem('chiikawa-sound-enabled') === '1'); const savedVolume = Number(localStorage.getItem('chiikawa-sound-volume') ?? 80); soundVolume.value = String(soundPack?.setVolume(savedVolume) ?? 80); } catch (_) {}
+    updateSoundToggle();
+    soundToggleBtn.addEventListener('click', () => toggleSettings('sound'));
+    soundEnabledToggle.addEventListener('click', () => { soundPack?.setEnabled(!soundPack.isEnabled()); updateSoundToggle(); });
+    soundVolume.addEventListener('input', () => { soundVolumeValue.textContent = `${soundPack?.setVolume(soundVolume.value) ?? soundVolume.value}%`; });
+    document.getElementById('soundPreviewBtn').addEventListener('click', () => { if (!soundPack?.isEnabled()) soundNotice('請先開啟語音提示，再試聽。'); else soundPack.play('start'); });
+    let soundRunToken = 0;
+    let soundCountdownTimers = [];
+    function clearSoundCountdown() { soundRunToken++; soundCountdownTimers.forEach(clearTimeout); soundCountdownTimers = []; }
+    startBtn.addEventListener('click', () => {
+      clearSoundCountdown();
+      const token = soundRunToken;
+      const scheduledAt = timerEnabled && runDate.value && runTime.value ? new Date(`${runDate.value}T${runTime.value}`).getTime() : null;
+      if (scheduledAt && scheduledAt - Date.now() > 0) {
+        const began = scheduledAt - Date.now();
+        for (const seconds of [10, 5, 4, 3, 2, 1]) {
+          const delay = began - seconds * 1000;
+          if (delay >= 0) soundCountdownTimers.push(setTimeout(() => { if (token === soundRunToken) soundPack?.countdown(seconds); }, delay));
+        }
+        soundCountdownTimers.push(setTimeout(() => { if (token === soundRunToken) soundPack?.play('start'); }, began));
+      } else soundPack?.play('start');
+    }, { capture: true });
+    stopBtn.addEventListener('click', clearSoundCountdown);
+    window.sniperAPI?.onStatus((status) => soundPack?.onStatus(status));
+    window.sniperAPI?.onLog(({ msg, level }) => { if (level === 'error' || /加購停止|流程錯誤/.test(msg || '')) soundPack?.play('error'); else if (/已開啟商店結帳頁/.test(msg || '')) soundPack?.play('checkout'); });
+
+    const timerPopover = document.getElementById('timerPopover');
+    const cardPopover = document.getElementById('cardPopover');
+    const aiPopover = document.getElementById('aiPopover');
+    const timerBadge = document.getElementById('timerBadge');
+    const cardBadge = document.getElementById('cardBadge');
+    const settingsArea = document.querySelector('.brand-area');
+    let timerEnabled = false;
+
+    function closeSettings() {
+      timerPopover.hidden = true;
+      cardPopover.hidden = true;
+      aiPopover.hidden = true;
+      const soundWasOpen = !soundPopover.hidden;
+      soundPopover.hidden = true;
+      timerSettingsBtn.setAttribute('aria-expanded', 'false');
+      cardSettingsBtn.setAttribute('aria-expanded', 'false');
+      aiSettingsBtn.setAttribute('aria-expanded', 'false');
+      soundToggleBtn.setAttribute('aria-expanded', 'false');
+    }
+    function toggleSettings(panel) {
+      const target = panel === 'timer' ? timerPopover : panel === 'card' ? cardPopover : panel === 'sound' ? soundPopover : aiPopover;
+      const button = panel === 'timer' ? timerSettingsBtn : panel === 'card' ? cardSettingsBtn : panel === 'sound' ? soundToggleBtn : aiSettingsBtn;
+      const isOpening = target.hidden;
+      closeSettings();
+      if (isOpening) {
+        target.hidden = false;
+        button.setAttribute('aria-expanded', 'true');
+      }
+    }
+    timerSettingsBtn.addEventListener('click', () => toggleSettings('timer'));
+    cardSettingsBtn.addEventListener('click', () => toggleSettings('card'));
+    aiSettingsBtn.addEventListener('click', () => toggleSettings('ai'));
+    window.sniperAPI?.onSettingsDismiss?.(closeSettings);
+    document.addEventListener('pointerdown', (event) => {
+      if (!settingsArea.contains(event.target)) closeSettings();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && (!timerPopover.hidden || !cardPopover.hidden || !aiPopover.hidden || !soundPopover.hidden)) {
+        closeSettings();
+        event.stopPropagation();
+      }
+    }, true);
+
+    function saveTimerSettings() {
+      try { localStorage.setItem(TIMER_SETTINGS_KEY, JSON.stringify({ enabled: timerEnabled, date: runDate.value, time: runTime.value })); } catch (_) {}
+    }
+    function refreshTimerState() {
+      timerToggle.textContent = `定時功能：${timerEnabled ? '開啟' : '關閉'}`;
+      timerToggle.classList.toggle('enabled', timerEnabled);
+      timerToggle.setAttribute('aria-pressed', String(timerEnabled));
+      timerFields.hidden = !timerEnabled;
+      runDate.disabled = runTime.disabled = !timerEnabled;
+      timerBadge.textContent = timerEnabled ? (runDate.value && runTime.value ? `${runDate.value} ${runTime.value}` : '開啟') : '關閉';
+      timerBadge.classList.toggle('enabled', timerEnabled);
+    }
+    try {
+      const savedTimer = JSON.parse(localStorage.getItem(TIMER_SETTINGS_KEY) || 'null');
+      if (savedTimer && typeof savedTimer === 'object') {
+        runDate.value = /^\d{4}-\d{2}-\d{2}$/.test(savedTimer.date || '') ? savedTimer.date : '';
+        runTime.value = /^\d{2}:\d{2}(?::\d{2})?$/.test(savedTimer.time || '') ? savedTimer.time : '';
+        timerEnabled = savedTimer.enabled === true;
+      }
+    } catch (_) {}
+    refreshTimerState();
+
+    function localDateValue(date) {
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    }
+    function setSuggestedRunTime() {
+      const soon = new Date(Date.now() + 60000);
+      soon.setMilliseconds(0);
+      runDate.value = localDateValue(soon);
+      runTime.value = `${String(soon.getHours()).padStart(2, '0')}:${String(soon.getMinutes()).padStart(2, '0')}:00`;
+    }
+    timerToggle.addEventListener('click', () => {
+      timerEnabled = !timerEnabled;
+      if (timerEnabled && (!runDate.value || !runTime.value)) setSuggestedRunTime();
+      refreshTimerState();
+      saveTimerSettings();
+      if (timerEnabled) soundPack?.play('timer_set');
+    });
+    runDate.addEventListener('change', () => { refreshTimerState(); saveTimerSettings(); if (timerEnabled) soundPack?.play('timer_set'); });
+    runTime.addEventListener('change', () => { refreshTimerState(); saveTimerSettings(); if (timerEnabled) soundPack?.play('timer_set'); });
+
+    function saveLastInputs() {
+      try {
+        localStorage.setItem(LAST_INPUTS_KEY, JSON.stringify({
+          siteUrl: document.getElementById('siteUrl').value,
+          items: document.getElementById('items').value
+        }));
+      } catch (_) {}
+    }
+    try {
+      const last = JSON.parse(localStorage.getItem(LAST_INPUTS_KEY) || 'null');
+      if (last?.siteUrl) document.getElementById('siteUrl').value = last.siteUrl;
+      if (typeof last?.items === 'string') document.getElementById('items').value = last.items;
+    } catch (_) {}
+    document.getElementById('siteUrl').addEventListener('input', saveLastInputs);
+    document.getElementById('items').addEventListener('input', saveLastInputs);
+    const cardSavedStatus = document.getElementById('cardSavedStatus');
+    const cardNumberInput = document.getElementById('cardNumber');
+    const cardExpiryInput = document.getElementById('cardExpiry');
+    const cardholderInput = document.getElementById('cardholder');
+    const saveCardBtn = document.getElementById('saveCardBtn');
+    const clearCardBtn = document.getElementById('clearCardBtn');
+    function setCardFeedback(message, level = '') {
+      cardSavedStatus.textContent = message;
+      cardSavedStatus.classList.remove('card-feedback-success', 'card-feedback-error');
+      if (level === 'success') cardSavedStatus.classList.add('card-feedback-success');
+      if (level === 'error') cardSavedStatus.classList.add('card-feedback-error');
+    }
+    function cardErrorMessage(error, fallback) {
+      return String(error?.message || fallback)
+        .replace(/^Error invoking remote method '[^']+': Error:\s*/i, '')
+        .replace(/^Error:\s*/i, '');
+    }
+    function restoreControlEditing() {
+      [document.getElementById('siteUrl'), document.getElementById('targetQty'), document.getElementById('items'), cardNumberInput, cardExpiryInput, cardholderInput]
+        .forEach((control) => {
+          if (!control) return;
+          control.disabled = false;
+          control.readOnly = false;
+          control.style.pointerEvents = 'auto';
+        });
+      runDate.disabled = runTime.disabled = !timerEnabled;
+    }
+    // Keep the editable field usable after save/delete, even if a browser-level
+    // password manager or a previous checkout autofill changed its focus state.
+    cardNumberInput.addEventListener('pointerdown', () => {
+      cardNumberInput.disabled = false;
+      cardNumberInput.readOnly = false;
+    });
+    function showCardSummary(summary) {
+      cardSavedStatus.textContent = summary?.saved ? `已加密保存 •••• ${summary.lastFour}（${summary.expiry}）` : '尚未保存';
+      cardBadge.textContent = summary?.saved ? `•••• ${summary.lastFour}` : '未保存';
+      cardBadge.classList.toggle('enabled', Boolean(summary?.saved));
+      if (summary?.saved) {
+        if (!cardExpiryInput.value) cardExpiryInput.value = summary.expiry || '';
+        if (!cardholderInput.value) cardholderInput.value = summary.cardholder || '';
+      }
+    }
+    if (window.sniperAPI?.getCardSummary) window.sniperAPI.getCardSummary().then(showCardSummary).catch(() => {});
+    const aiEnabledToggle = document.getElementById('aiEnabledToggle');
+    const aiApiKeyInput = document.getElementById('aiApiKey');
+    const aiModelInput = document.getElementById('aiModel');
+    const aiEndpointInput = document.getElementById('aiEndpoint');
+    const aiSavedStatus = document.getElementById('aiSavedStatus');
+    const saveAiBtn = document.getElementById('saveAiBtn');
+    const clearAiBtn = document.getElementById('clearAiBtn');
+    let aiEnabled = false;
+    function showAiSummary(summary) {
+      aiEnabled = summary?.enabled === true;
+      aiEnabledToggle.textContent = `AI 輔助：${aiEnabled ? '開啟' : '關閉'}`;
+      aiEnabledToggle.classList.toggle('enabled', aiEnabled);
+      aiEnabledToggle.setAttribute('aria-pressed', String(aiEnabled));
+      aiSettingsBtn.textContent = `AI 輔助：${aiEnabled ? '開' : '關'}`;
+      aiSettingsBtn.classList.toggle('enabled', aiEnabled);
+      aiEndpointInput.value = summary?.autoConfig ? '' : (summary?.endpoint || '');
+      aiModelInput.value = summary?.autoConfig ? '' : (summary?.model || '');
+      const providerStatus = summary?.providerSupported === false ? '此 Key 類型目前不支援' : `${summary?.provider || '自動辨識'}${summary?.model ? `／${summary.model}` : ''}`;
+      aiSavedStatus.textContent = `${summary?.keyConfigured ? 'API Key 已加密保存' : 'API Key 尚未設定'}；${providerStatus}；${aiEnabled ? '觸發時最多救援一次' : '功能關閉，不會呼叫 AI'}`;
+    }
+    function aiPayload(enabled = aiEnabled) {
+      return { enabled, apiKey: aiApiKeyInput.value, model: aiModelInput.value, endpoint: aiEndpointInput.value };
+    }
+    if (window.sniperAPI?.getAiSettings) window.sniperAPI.getAiSettings().then(showAiSummary).catch(() => { aiSavedStatus.textContent = 'AI 設定讀取失敗，功能維持關閉。'; });
+    saveAiBtn.addEventListener('click', async () => {
+      saveAiBtn.disabled = true;
+      try {
+        const summary = await window.sniperAPI.saveAiSettings(aiPayload());
+        aiApiKeyInput.value = '';
+        showAiSummary(summary);
+        aiSavedStatus.textContent += '；設定已加密保存';
+      } catch (error) {
+        aiSavedStatus.textContent = cardErrorMessage(error, '無法安全保存 AI 設定。');
+      } finally { saveAiBtn.disabled = false; restoreControlEditing(); }
+    });
+    aiEnabledToggle.addEventListener('click', async () => {
+      aiEnabledToggle.disabled = true;
+      try {
+        const summary = await window.sniperAPI.saveAiSettings(aiPayload(!aiEnabled));
+        aiApiKeyInput.value = '';
+        showAiSummary(summary);
+      } catch (error) {
+        aiSavedStatus.textContent = cardErrorMessage(error, '無法更新 AI 開關。');
+      } finally { aiEnabledToggle.disabled = false; restoreControlEditing(); }
+    });
+    clearAiBtn.addEventListener('click', async () => {
+      clearAiBtn.disabled = true;
+      try {
+        showAiSummary(await window.sniperAPI.clearAiSettings());
+        aiApiKeyInput.value = '';
+        aiSavedStatus.textContent = '已刪除 AI 設定與 API Key；功能已關閉。';
+      } catch (error) {
+        aiSavedStatus.textContent = cardErrorMessage(error, '無法刪除 AI 設定。');
+      } finally { clearAiBtn.disabled = false; restoreControlEditing(); }
+    });
+    saveCardBtn.addEventListener('click', async () => {
+      saveCardBtn.disabled = true;
+      try {
+        const summary = await window.sniperAPI.saveCardDetails({
+          number: cardNumberInput.value,
+          expiry: cardExpiryInput.value,
+          cardholder: cardholderInput.value
+        });
+        cardNumberInput.value = '';
+        cardExpiryInput.value = summary.expiry || cardExpiryInput.value;
+        cardholderInput.value = summary.cardholder || cardholderInput.value;
+        showCardSummary(summary);
+        setCardFeedback(`卡片資料已加密保存 •••• ${summary.lastFour}；安全碼不會保存。`, 'success');
+      } catch (error) {
+        setCardFeedback(cardErrorMessage(error, '無法安全保存卡片資料。'), 'error');
+      } finally {
+        saveCardBtn.disabled = false;
+        restoreControlEditing();
+      }
+    });
+    clearCardBtn.addEventListener('click', async () => {
+      clearCardBtn.disabled = true;
+      try {
+        showCardSummary(await window.sniperAPI.clearCardDetails());
+        cardNumberInput.value = '';
+        cardExpiryInput.value = '';
+        cardholderInput.value = '';
+        setCardFeedback('已刪除保存資料；可立即重新輸入。', 'success');
+      } catch (error) {
+        setCardFeedback(cardErrorMessage(error, '無法刪除保存的卡片資料。'), 'error');
+      } finally {
+        clearCardBtn.disabled = false;
+        restoreControlEditing();
+      }
+    });
+    function renderSlots(slots) {
+      slotsGrid.innerHTML = '';
+      slots.forEach((s) => {
+        const card = document.createElement('div');
+        card.className = 'slot-card';
+        const head = document.createElement('div');
+        head.className = 'slot-head';
+        const name = document.createElement('span');
+        name.textContent = '商店視窗';
+        const badge = document.createElement('span');
+        badge.className = `st-badge st-${s.status}`;
+        badge.textContent = s.status;
+        head.append(name, badge);
+        const item = document.createElement('div');
+        item.className = 'slot-item';
+        item.title = s.currentItem || '';
+        item.textContent = `商品：${s.currentItem || '-'}`;
+        const meta = document.createElement('div');
+        meta.className = 'slot-meta';
+        const latency = document.createElement('span');
+        latency.textContent = `耗時：${s.latencyMs} ms`;
+        const added = document.createElement('span');
+        added.textContent = `已加購：${(s.addedItems || []).length} 項`;
+        meta.append(latency, added);
+        card.append(head, item, meta);
+        slotsGrid.appendChild(card);
+      });
+    }
+
+    openShopBtn.addEventListener('click', () => {
+      if (!window.sniperAPI) return alert('請使用 start.bat 啟動程式。');
+      const siteUrl = document.getElementById('siteUrl').value.trim();
+      try {
+        const parsed = new URL(siteUrl);
+        if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error();
+      } catch (_) {
+        alert('請輸入有效的 http 或 https 網址');
+        return;
+      }
+      window.sniperAPI.openShop(siteUrl);
+    });
+
+    startBtn.addEventListener('click', () => {
+      if (!window.sniperAPI) {
+        alert('目前是用一般瀏覽器開啟，無法執行搶購程式。請關閉此頁並雙擊專案資料夾中的 start.bat。');
+        return;
+      }
+      const items = document.getElementById('items').value.split('\n').map((x) => x.trim()).filter(Boolean);
+      const targetQty = Number(document.getElementById('targetQty').value);
+      if (!Number.isSafeInteger(targetQty) || targetQty < 1) {
+        alert('請輸入大於 0 的整數數量');
+        return;
+      }
+
+      if (!items.length) {
+        alert('請至少輸入一個目標商品關鍵字');
+        return;
+      }
+      const siteUrl = document.getElementById('siteUrl').value.trim();
+      try {
+        const parsed = new URL(siteUrl);
+        if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error();
+      } catch (_) {
+        alert('請輸入有效的 http 或 https 網址');
+        return;
+      }
+
+      let scheduledAt = null;
+      if (timerEnabled) {
+        if (!runDate.value || !runTime.value) return alert('請選擇定時日期與時間');
+        const localDateTime = new Date(`${runDate.value}T${runTime.value}`);
+        if (Number.isNaN(localDateTime.getTime())) return alert('定時日期或時間無效');
+        scheduledAt = localDateTime.getTime();
+      }
+      saveLastInputs();
+      window.sniperAPI.start({
+        siteUrl,
+        targetQty,
+        items,
+        scheduledAt
+      });
+    });
+
+    stopBtn.addEventListener('click', () => {
+      if (window.sniperAPI) window.sniperAPI.stop();
+    });
+    document.getElementById('clearLog').addEventListener('click', () => (logsEl.innerHTML = ''));
+
+    function applyBrowserPaneState(visible) {
+      document.body.classList.toggle('browser-collapsed', !visible);
+      browserToggleBtn.innerHTML = `${visible ? '收合瀏覽器' : '展開瀏覽器'} <kbd>F10</kbd>`;
+      browserToggleBtn.title = `${visible ? '收合' : '展開'}商店瀏覽器（F10）`;
+    }
+    const browserToolbar = {
+      pane: document.getElementById('shopPane'),
+      address: document.getElementById('shopAddress'),
+      back: document.getElementById('shopBackBtn'),
+      forward: document.getElementById('shopForwardBtn'),
+      reload: document.getElementById('shopReloadBtn'),
+      go: document.getElementById('shopGoBtn'),
+      zoom: document.getElementById('shopZoomBtn'),
+      bookmark: document.getElementById('shopBookmarkBtn'),
+      bookmarks: document.getElementById('shopBookmarksBtn'),
+      panel: document.getElementById('shopToolPanel'),
+      state: null,
+      panelMode: ''
+    };
+    function applyBrowserToolbarState(state = {}) {
+      browserToolbar.state = state;
+      if (document.activeElement !== browserToolbar.address) browserToolbar.address.value = state.url || '';
+      browserToolbar.back.disabled = !state.canGoBack;
+      browserToolbar.forward.disabled = !state.canGoForward;
+      browserToolbar.reload.textContent = state.loading ? '…' : '⟳';
+      browserToolbar.reload.title = state.loading ? '網頁載入中' : '重新整理';
+      browserToolbar.bookmark.classList.toggle('saved', Boolean(state.currentBookmarked));
+      browserToolbar.bookmark.textContent = state.currentBookmarked ? '★' : '☆';
+      browserToolbar.bookmark.setAttribute('aria-label', state.currentBookmarked ? '移除書籤' : '加入書籤');
+      const zoom = Number(state.zoomFactor) || 1;
+      browserToolbar.zoom.textContent = zoom === 1 ? '⌕' : `${Math.round(zoom * 100)}%`;
+      browserToolbar.zoom.title = `網頁縮放：${Math.round(zoom * 100)}%`;
+      if (browserToolbar.panelMode === 'bookmarks') renderBrowserBookmarks(state.bookmarks || []);
+      if (browserToolbar.panelMode === 'zoom') renderBrowserZoom(zoom);
+    }
+    function renderBrowserZoom(zoom) {
+      browserToolbar.panel.replaceChildren();
+      const row = document.createElement('div');
+      row.className = 'shop-zoom-panel';
+      const value = document.createElement('span');
+      value.className = 'shop-zoom-value';
+      value.textContent = `${Math.round(zoom * 100)}%`;
+      const button = (text, label, action) => {
+        const el = document.createElement('button'); el.type = 'button'; el.textContent = text; el.title = label; el.setAttribute('aria-label', label); el.addEventListener('click', action); return el;
+      };
+      row.append(value,
+        button('−', '縮小', () => window.sniperAPI.browserZoom(Math.max(.5, Math.round((zoom - .1 + Number.EPSILON) * 10) / 10))),
+        button('+', '放大', () => window.sniperAPI.browserZoom(Math.min(2, Math.round((zoom + .1 + Number.EPSILON) * 10) / 10))),
+        button('重設', '重設縮放', () => window.sniperAPI.browserZoom(1)));
+      browserToolbar.panel.appendChild(row);
+    }
+    function renderBrowserBookmarks(bookmarks) {
+      browserToolbar.panel.replaceChildren();
+      const list = document.createElement('div'); list.className = 'shop-bookmarks-panel';
+      if (!bookmarks.length) {
+        const empty = document.createElement('div'); empty.className = 'shop-bookmark-empty'; empty.textContent = '尚未儲存書籤'; list.appendChild(empty);
+      }
+      for (const item of bookmarks) {
+        const row = document.createElement('div'); row.className = 'shop-bookmark-row';
+        const link = document.createElement('a'); link.className = 'shop-bookmark-link'; link.href = '#'; link.title = item.url; link.textContent = item.title || item.url;
+        link.addEventListener('click', (event) => { event.preventDefault(); closeBrowserToolPanel(); window.sniperAPI.browserGo(item.url); });
+        const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'shop-bookmark-remove'; remove.textContent = '×'; remove.title = '刪除書籤'; remove.setAttribute('aria-label', `刪除書籤 ${item.title || item.url}`);
+        remove.addEventListener('click', () => window.sniperAPI.browserRemoveBookmark(item.id));
+        row.append(link, remove); list.appendChild(row);
+      }
+      browserToolbar.panel.appendChild(list);
+    }
+    function closeBrowserToolPanel() {
+      browserToolbar.panelMode = '';
+      browserToolbar.panel.hidden = true;
+      browserToolbar.bookmarks.setAttribute('aria-expanded', 'false');
+      requestAnimationFrame(() => window.sniperAPI?.layoutChanged());
+    }
+    function openBrowserToolPanel(mode) {
+      if (browserToolbar.panelMode === mode) return closeBrowserToolPanel();
+      browserToolbar.panelMode = mode;
+      browserToolbar.panel.hidden = false;
+      browserToolbar.bookmarks.setAttribute('aria-expanded', String(mode === 'bookmarks'));
+      if (mode === 'zoom') renderBrowserZoom(Number(browserToolbar.state?.zoomFactor) || 1);
+      else renderBrowserBookmarks(browserToolbar.state?.bookmarks || []);
+      requestAnimationFrame(() => window.sniperAPI?.layoutChanged());
+    }
+    async function navigateFromAddress() {
+      let value = browserToolbar.address.value.trim();
+      if (!/^[a-z][a-z0-9+.-]*:/i.test(value)) value = `https://${value}`;
+      try {
+        const url = new URL(value);
+        if (!['http:', 'https:'].includes(url.protocol)) throw new Error();
+        await window.sniperAPI.browserGo(url.href);
+        browserToolbar.address.setCustomValidity('');
+      } catch (_) {
+        browserToolbar.address.setCustomValidity('請輸入有效的 http 或 https 網址');
+        browserToolbar.address.reportValidity();
+      }
+    }
+    browserToolbar.back.addEventListener('click', () => window.sniperAPI?.browserBack());
+    browserToolbar.forward.addEventListener('click', () => window.sniperAPI?.browserForward());
+    browserToolbar.reload.addEventListener('click', () => window.sniperAPI?.browserReload());
+    browserToolbar.go.addEventListener('click', navigateFromAddress);
+    browserToolbar.address.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); navigateFromAddress(); } });
+    browserToolbar.zoom.addEventListener('click', () => openBrowserToolPanel('zoom'));
+    browserToolbar.bookmarks.addEventListener('click', () => openBrowserToolPanel('bookmarks'));
+    browserToolbar.bookmark.addEventListener('click', () => window.sniperAPI?.browserToggleBookmark());
+    document.addEventListener('pointerdown', (event) => { if (!browserToolbar.pane.contains(event.target)) closeBrowserToolPanel(); });
+    document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && browserToolbar.panelMode) closeBrowserToolPanel(); });
+    browserToggleBtn.addEventListener('click', () => window.sniperAPI?.toggleBrowser());
+    const lastShortcutAt = new Map();
+    function runShortcut(key) {
+      const now = Date.now();
+      if (now - (lastShortcutAt.get(key) || 0) < 250) return;
+      lastShortcutAt.set(key, now);
+      if (key === 'F10') window.sniperAPI?.toggleBrowser();
+      else if (key === 'F8' && !startBtn.disabled) startBtn.click();
+      else if (key === 'F9' && !stopBtn.disabled) stopBtn.click();
+    }
+    document.addEventListener('keydown', (event) => {
+      const key = event.key.toUpperCase();
+      if (!['F8', 'F9', 'F10'].includes(key) || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      event.preventDefault();
+      if (!event.repeat) runShortcut(key);
+    });
+
+    if (window.sniperAPI) {
+      window.sniperAPI.getBrowserState().then(applyBrowserPaneState);
+      window.sniperAPI.onBrowserState(applyBrowserPaneState);
+      window.sniperAPI.getBrowserToolbarState().then(applyBrowserToolbarState);
+      window.sniperAPI.onBrowserToolbarState(applyBrowserToolbarState);
+      let layoutUpdateQueued = false;
+      const scheduleShopLayoutUpdate = () => {
+        if (layoutUpdateQueued) return;
+        layoutUpdateQueued = true;
+        requestAnimationFrame(() => {
+          layoutUpdateQueued = false;
+          window.sniperAPI.layoutChanged();
+        });
+      };
+      window.addEventListener('resize', scheduleShopLayoutUpdate);
+      const layoutObserver = new ResizeObserver(scheduleShopLayoutUpdate);
+      layoutObserver.observe(document.querySelector('.main'));
+      layoutObserver.observe(document.getElementById('shopPane'));
+      layoutObserver.observe(document.getElementById('shopViewport'));
+      layoutObserver.observe(document.getElementById('shopToolPanel'));
+      const layoutStorageKey = 'chiikawa-sniper-layout-v1';
+      const mainLayout = document.getElementById('mainLayout');
+      const controlPanel = document.querySelector('.control-panel');
+      const layoutToggleBtn = document.getElementById('layoutToggleBtn');
+      const horizontalSplitter = document.getElementById('horizontalSplitter');
+      const verticalSplitter = document.getElementById('verticalSplitter');
+      const applyLayout = (mode) => {
+        const stacked = mode === 'stacked';
+        document.body.classList.toggle('stacked-layout', stacked);
+        layoutToggleBtn.textContent = `佈局：${stacked ? '上下' : '左右'}`;
+        layoutToggleBtn.setAttribute('aria-pressed', String(stacked));
+        horizontalSplitter.setAttribute('aria-orientation', stacked ? 'horizontal' : 'vertical');
+        horizontalSplitter.setAttribute('aria-label', stacked ? '調整控制台與商店瀏覽器高度' : '調整控制台與商店瀏覽器寬度');
+        scheduleShopLayoutUpdate();
+      };
+      try {
+        const savedLayout = JSON.parse(localStorage.getItem(layoutStorageKey) || '{}');
+        applyLayout(savedLayout.mode === 'stacked' ? 'stacked' : 'side');
+        if (Number.isFinite(savedLayout.consoleWidth)) mainLayout.style.setProperty('--console-width', `${Math.min(70, Math.max(30, savedLayout.consoleWidth))}%`);
+        if (Number.isFinite(savedLayout.consoleHeight)) mainLayout.style.setProperty('--console-height', `${Math.min(75, Math.max(25, savedLayout.consoleHeight))}%`);
+        if (Number.isFinite(savedLayout.inputHeight)) controlPanel.style.setProperty('--input-height', `${Math.min(75, Math.max(25, savedLayout.inputHeight))}%`);
+      } catch (_) { applyLayout('side'); }
+      const saveLayout = () => {
+        try {
+          localStorage.setItem(layoutStorageKey, JSON.stringify({
+            mode: document.body.classList.contains('stacked-layout') ? 'stacked' : 'side',
+            consoleWidth: parseFloat(mainLayout.style.getPropertyValue('--console-width')) || 42,
+            consoleHeight: parseFloat(mainLayout.style.getPropertyValue('--console-height')) || 52,
+            inputHeight: parseFloat(controlPanel.style.getPropertyValue('--input-height')) || 48
+          }));
+        } catch (_) {}
+        scheduleShopLayoutUpdate();
+      };
+      layoutToggleBtn.addEventListener('click', () => {
+        const next = document.body.classList.contains('stacked-layout') ? 'side' : 'stacked';
+        applyLayout(next);
+        saveLayout();
+      });
+      const bindSplitter = (splitter, axis) => {
+        let drag = null;
+        splitter.addEventListener('pointerdown', (event) => {
+          if (event.button !== 0) return;
+          const host = axis === 'x' ? mainLayout : controlPanel;
+          const horizontal = axis === 'main' ? !document.body.classList.contains('stacked-layout') : axis === 'x';
+          drag = { pointerId: event.pointerId, horizontal, start: horizontal ? event.clientX : event.clientY,
+            initial: axis === 'main' ? (horizontal ? controlPanel.getBoundingClientRect().width : controlPanel.getBoundingClientRect().height) : document.querySelector('.control-scroll').getBoundingClientRect().height,
+            size: host.getBoundingClientRect()[horizontal ? 'width' : 'height'] };
+          splitter.classList.add('dragging');
+          splitter.setPointerCapture(event.pointerId);
+          event.preventDefault();
+        });
+        splitter.addEventListener('pointermove', (event) => {
+          if (!drag || event.pointerId !== drag.pointerId) return;
+          const delta = (drag.horizontal ? event.clientX : event.clientY) - drag.start;
+          if (axis === 'main' && drag.horizontal) {
+            const usable = mainLayout.clientWidth - 9;
+            mainLayout.style.setProperty('--console-width', `${Math.min(70, Math.max(30, (drag.initial + delta) / usable * 100))}%`);
+          } else if (axis === 'main') {
+            const usable = mainLayout.clientHeight - 9;
+            mainLayout.style.setProperty('--console-height', `${Math.min(75, Math.max(25, (drag.initial + delta) / Math.max(1, usable) * 100))}%`);
+          } else {
+            controlPanel.style.setProperty('--input-height', `${Math.min(75, Math.max(25, (drag.initial + delta) / Math.max(1, drag.size) * 100))}%`);
+          }
+          saveLayout();
+        });
+        const endDrag = (event) => {
+          if (!drag || event.pointerId !== drag.pointerId) return;
+          drag = null;
+          splitter.classList.remove('dragging');
+          saveLayout();
+        };
+        splitter.addEventListener('pointerup', endDrag);
+        splitter.addEventListener('pointercancel', endDrag);
+        splitter.addEventListener('keydown', (event) => {
+          const horizontal = axis === 'main' ? !document.body.classList.contains('stacked-layout') : false;
+          const negative = horizontal ? 'ArrowLeft' : 'ArrowUp';
+          const positive = horizontal ? 'ArrowRight' : 'ArrowDown';
+          if (event.key !== negative && event.key !== positive) return;
+          event.preventDefault();
+          const delta = (event.key === negative ? -1 : 1) * (event.shiftKey ? 5 : 1);
+          const host = axis === 'x' ? mainLayout : controlPanel;
+          if (axis === 'main' && horizontal) {
+            const current = host.querySelector('.control-panel').getBoundingClientRect().width;
+            const usable = mainLayout.clientWidth - 9;
+            mainLayout.style.setProperty('--console-width', `${Math.min(70, Math.max(30, (current + delta * 12) / usable * 100))}%`);
+          } else if (axis === 'main') {
+            const current = controlPanel.getBoundingClientRect().height;
+            const usable = mainLayout.clientHeight - 9;
+            mainLayout.style.setProperty('--console-height', `${Math.min(75, Math.max(25, (current + delta * 8) / Math.max(1, usable) * 100))}%`);
+          } else {
+            const current = document.querySelector('.control-scroll').getBoundingClientRect().height;
+            controlPanel.style.setProperty('--input-height', `${Math.min(75, Math.max(25, (current + delta * 8) / Math.max(1, host.clientHeight) * 100))}%`);
+          }
+          saveLayout();
+        });
+      };
+      bindSplitter(horizontalSplitter, 'main');
+      bindSplitter(verticalSplitter, 'y');
+      window.sniperAPI.onShortcut(runShortcut);
+      window.sniperAPI.onSlots(renderSlots);
+      window.sniperAPI.onLog(({ ts, msg, level }) => {
+        const div = document.createElement('div');
+        div.className = `log-${level}`;
+        const stamp = document.createElement('span');
+        stamp.className = 'ts';
+        stamp.textContent = `[${ts}] `;
+        div.append(stamp, document.createTextNode(msg));
+        logsEl.appendChild(div);
+        while (logsEl.childElementCount > 500) logsEl.firstElementChild?.remove();
+        logsEl.scrollTop = logsEl.scrollHeight;
+      });
+
+      window.sniperAPI.onStatus(({ phase, remainingTarget, completedSlots }) => {
+        remQtyEl.textContent = remainingTarget ?? remQtyEl.textContent;
+        doneSlotsEl.textContent = completedSlots ?? doneSlotsEl.textContent;
+        statusPill.className = 'pill ' + (phase !== 'idle' ? phase : '');
+
+        if (phase === 'waiting') {
+          statusPill.textContent = '倒數等待中';
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+        } else if (phase === 'waiting-availability') {
+          statusPill.textContent = '等待商品可購買';
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+        } else if (phase === 'waiting-queue') {
+          statusPill.textContent = '商店排隊等待中';
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+        } else if (phase === 'waiting-captcha') {
+          statusPill.textContent = '驗證碼暫停中';
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+        } else if (phase === 'ai-rescue') {
+          statusPill.textContent = 'AI 輔助核對中';
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+        } else if (phase === 'ai-degraded') {
+          statusPill.textContent = 'AI 已降級';
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+        } else if (phase === 'waiting-manual') {
+          statusPill.textContent = '等待商店頁操作';
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+        } else if (phase === 'running') {
+          statusPill.textContent = '正在核對／加購';
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+        } else {
+          statusPill.textContent = '待命中';
+          startBtn.disabled = false;
+          stopBtn.disabled = true;
+        }
+      });
+    } else {
+      statusPill.textContent = '請使用 start.bat 啟動';
+      statusPill.style.color = 'var(--amber)';
+      logsEl.innerHTML = '<div class="log-warn">目前以一般瀏覽器開啟，搶購功能無法連接主程式。請關閉此頁並雙擊專案資料夾中的 start.bat。</div>';
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,32 @@
+# Dependencies and generated output
+node_modules/
+logs/
+release/
+dist/
+build/
+coverage/
+*.log
+
+# Electron runtime binaries are distributed separately in the portable ZIP.
+runtime/electron/
+
+# User settings, browser sessions, local secrets, and credentials
+.env
+.env.*
+!.env.example
+config.json
+config.*.json
+discord-webhook.local.*
+user-data/
+userdata/
+session/
+sessions/
+browser-profile/
+persisted-session/
+*.sqlite
+*.sqlite3
+*.db
+
+# Local portable staging folders / archives
+chiikawa-multi-slot-sniper-portable-*/
+駭客龍購物幫手-portable-*.zip
