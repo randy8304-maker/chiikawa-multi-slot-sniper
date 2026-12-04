@@ -1,7 +1,9 @@
 'use strict';
 
 // Keep webhook credentials out of source control. Configure this only on trusted machines.
-const DISCORD_WEBHOOK_URL = process.env.DISCORD_ERROR_WEBHOOK_URL || '';
+const DISCORD_WEBHOOK_URL = typeof process !== 'undefined' && process.env
+  ? process.env.DISCORD_ERROR_WEBHOOK_URL || ''
+  : '';
 
 function redactText(value) {
   return String(value ?? '')
