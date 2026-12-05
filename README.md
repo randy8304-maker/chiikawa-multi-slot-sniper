@@ -23,8 +23,7 @@
 
 ## 二、 操作功能說明
 
-<img width="1541" height="947" alt="image" src="https://github.com/user-attachments/assets/acad3ebc-da94-4563-87eb-ce26db95e5a2" />
-
+<img width="2551" height="1395" alt="image" src="https://github.com/user-attachments/assets/73230d24-b338-40b8-afcb-f2f06ed3f843" />
 
 ### 1. 畫面排版與快捷鍵
 * **左右／上下畫面切換**：可依照你的螢幕大小或習慣，自由切換控制面板與網頁視窗的排列方式（左右並排或上下分割）。
