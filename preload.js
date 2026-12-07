@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('sniperAPI', {
+  version: process.argv.find(arg => arg.startsWith('--helper-version='))?.slice('--helper-version='.length),
   openShop: (url) => ipcRenderer.send('sniper:open-shop', url),
   toggleBrowser: () => ipcRenderer.send('sniper:browser-toggle'),
   getBrowserState: () => ipcRenderer.invoke('sniper:browser-state'),
@@ -11,6 +12,8 @@ contextBridge.exposeInMainWorld('sniperAPI', {
   browserForward: () => ipcRenderer.invoke('sniper:browser-forward'),
   browserReload: () => ipcRenderer.invoke('sniper:browser-reload'),
   browserZoom: (value) => ipcRenderer.invoke('sniper:browser-zoom', value),
+  showZoomPopover: () => ipcRenderer.send('sniper:show-zoom'),
+  hideZoomPopover: () => ipcRenderer.send('sniper:hide-zoom'),
   browserToggleBookmark: () => ipcRenderer.invoke('sniper:browser-bookmark-toggle'),
   browserRemoveBookmark: (id) => ipcRenderer.invoke('sniper:browser-bookmark-remove', id),
   setHelpDialogOpen: (open) => ipcRenderer.invoke('sniper:help-dialog', Boolean(open)),

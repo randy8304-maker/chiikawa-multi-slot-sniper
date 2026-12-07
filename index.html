@@ -141,10 +141,6 @@
     #shopToolbar #shopBookmarkBtn.saved { color:#f9ab00; }
     #shopToolPanel { flex:0 0 auto; max-height:min(42vh,300px); overflow:auto; background:#fff; color:#202124; border-bottom:1px solid #dadce0; box-shadow:0 2px 6px #20212418; font:13px "Segoe UI",sans-serif; z-index:2; }
     #shopToolPanel[hidden] { display:none; }
-    .shop-zoom-panel { display:flex; align-items:center; gap:8px; padding:9px 12px; }
-    .shop-zoom-value { min-width:48px; text-align:center; font-weight:600; font-variant-numeric:tabular-nums; }
-    .shop-zoom-panel button { border:1px solid #dadce0; border-radius:7px; background:#fff; color:#3c4043; min-width:34px; height:29px; cursor:pointer; }
-    .shop-zoom-panel #shopZoomReset { margin-left:auto; padding:0 10px; }
     .shop-bookmarks-panel { padding:7px; }
     .shop-bookmark-row { display:flex; align-items:center; gap:6px; min-width:0; padding:3px; border-radius:7px; }
     .shop-bookmark-row:hover { background:#f1f3f4; }
@@ -366,7 +362,7 @@
   </header>
 
   <dialog id="helpDialog" aria-labelledby="helpTitle">
-    <div class="dialog-head"><h2 id="helpTitle">使用說明</h2><button id="closeHelpBtn" class="dialog-close" type="button" aria-label="關閉">×</button></div>
+    <div class="dialog-head"><h2 id="helpTitle">使用說明 <small id="appVersion"></small></h2><button id="closeHelpBtn" class="dialog-close" type="button" aria-label="關閉">×</button></div>
     <div class="dialog-content">
       <h3>基本操作</h3><p>輸入商品／系列頁網址、每款數量與商品關鍵字（每行一款），按「啟動購物流程」開始。程式會核對商品名稱、可購狀態及商店限購數量；售完或找不到的商品會略過並繼續處理其他目標。</p>
       <h3>排隊、未開賣與限流</h3><p>遇到商店排隊頁時，程式會保留目前頁面並等待商店放行，不會自行重新整理；啟用定時功能時，尚未開賣的商品會依控速策略重試，未啟用定時則略過。HTTP 429 會依 Retry-After 退避。你可隨時按「停止」取消等待。</p>
@@ -434,7 +430,7 @@
         <button id="shopReloadBtn" type="button" title="重新整理" aria-label="重新整理">⟳</button>
         <input id="shopAddress" type="text" title="目前網址" aria-label="目前網址" spellcheck="false" placeholder="輸入商店網址">
         <button id="shopGoBtn" type="button">前往</button>
-        <button id="shopZoomBtn" type="button" title="網頁縮放" aria-label="網頁縮放">⌕</button>
+        <button id="shopZoomBtn" type="button" title="網頁縮放" aria-label="網頁縮放">100%</button>
         <button id="shopBookmarkBtn" type="button" title="加入／移除目前頁面的書籤" aria-label="加入書籤">☆</button>
         <button id="shopBookmarksBtn" type="button" title="顯示書籤" aria-expanded="false">書籤</button>
       </div>
@@ -447,6 +443,7 @@
   <script src="discord-error-reporter.js"></script>
   <script>
     const startBtn = document.getElementById('startBtn');
+    if (window.sniperAPI?.version) document.getElementById('appVersion').textContent = 'v' + window.sniperAPI.version;
     const stopBtn = document.getElementById('stopBtn');
     const openShopBtn = document.getElementById('openShopBtn');
     const slotsGrid = document.getElementById('slotsGrid');
@@ -860,26 +857,9 @@
       browserToolbar.bookmark.textContent = state.currentBookmarked ? '★' : '☆';
       browserToolbar.bookmark.setAttribute('aria-label', state.currentBookmarked ? '移除書籤' : '加入書籤');
       const zoom = Number(state.zoomFactor) || 1;
-      browserToolbar.zoom.textContent = zoom === 1 ? '⌕' : `${Math.round(zoom * 100)}%`;
+      browserToolbar.zoom.textContent = `${Math.round(zoom * 100)}%`;
       browserToolbar.zoom.title = `網頁縮放：${Math.round(zoom * 100)}%`;
       if (browserToolbar.panelMode === 'bookmarks') renderBrowserBookmarks(state.bookmarks || []);
-      if (browserToolbar.panelMode === 'zoom') renderBrowserZoom(zoom);
-    }
-    function renderBrowserZoom(zoom) {
-      browserToolbar.panel.replaceChildren();
-      const row = document.createElement('div');
-      row.className = 'shop-zoom-panel';
-      const value = document.createElement('span');
-      value.className = 'shop-zoom-value';
-      value.textContent = `${Math.round(zoom * 100)}%`;
-      const button = (text, label, action) => {
-        const el = document.createElement('button'); el.type = 'button'; el.textContent = text; el.title = label; el.setAttribute('aria-label', label); el.addEventListener('click', action); return el;
-      };
-      row.append(value,
-        button('−', '縮小', () => window.sniperAPI.browserZoom(Math.max(.5, Math.round((zoom - .1 + Number.EPSILON) * 10) / 10))),
-        button('+', '放大', () => window.sniperAPI.browserZoom(Math.min(2, Math.round((zoom + .1 + Number.EPSILON) * 10) / 10))),
-        button('重設', '重設縮放', () => window.sniperAPI.browserZoom(1)));
-      browserToolbar.panel.appendChild(row);
     }
     function renderBrowserBookmarks(bookmarks) {
       browserToolbar.panel.replaceChildren();
@@ -898,18 +878,18 @@
       browserToolbar.panel.appendChild(list);
     }
     function closeBrowserToolPanel() {
+      if (!browserToolbar.panelMode) return;
       browserToolbar.panelMode = '';
       browserToolbar.panel.hidden = true;
       browserToolbar.bookmarks.setAttribute('aria-expanded', 'false');
       requestAnimationFrame(() => window.sniperAPI?.layoutChanged());
     }
-    function openBrowserToolPanel(mode) {
-      if (browserToolbar.panelMode === mode) return closeBrowserToolPanel();
-      browserToolbar.panelMode = mode;
+    function toggleBrowserBookmarks() {
+      if (browserToolbar.panelMode === 'bookmarks') return closeBrowserToolPanel();
+      browserToolbar.panelMode = 'bookmarks';
       browserToolbar.panel.hidden = false;
-      browserToolbar.bookmarks.setAttribute('aria-expanded', String(mode === 'bookmarks'));
-      if (mode === 'zoom') renderBrowserZoom(Number(browserToolbar.state?.zoomFactor) || 1);
-      else renderBrowserBookmarks(browserToolbar.state?.bookmarks || []);
+      browserToolbar.bookmarks.setAttribute('aria-expanded', 'true');
+      renderBrowserBookmarks(browserToolbar.state?.bookmarks || []);
       requestAnimationFrame(() => window.sniperAPI?.layoutChanged());
     }
     async function navigateFromAddress() {
@@ -930,10 +910,16 @@
     browserToolbar.reload.addEventListener('click', () => window.sniperAPI?.browserReload());
     browserToolbar.go.addEventListener('click', navigateFromAddress);
     browserToolbar.address.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); navigateFromAddress(); } });
-    browserToolbar.zoom.addEventListener('click', () => openBrowserToolPanel('zoom'));
-    browserToolbar.bookmarks.addEventListener('click', () => openBrowserToolPanel('bookmarks'));
+    browserToolbar.zoom.addEventListener('click', () => {
+      closeBrowserToolPanel();
+      window.sniperAPI?.showZoomPopover();
+    });
+    browserToolbar.bookmarks.addEventListener('click', toggleBrowserBookmarks);
     browserToolbar.bookmark.addEventListener('click', () => window.sniperAPI?.browserToggleBookmark());
-    document.addEventListener('pointerdown', (event) => { if (!browserToolbar.pane.contains(event.target)) closeBrowserToolPanel(); });
+    document.addEventListener('pointerdown', (event) => {
+      if (!browserToolbar.zoom.contains(event.target)) window.sniperAPI?.hideZoomPopover();
+      if (!browserToolbar.pane.contains(event.target)) closeBrowserToolPanel();
+    });
     document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && browserToolbar.panelMode) closeBrowserToolPanel(); });
     browserToggleBtn.addEventListener('click', () => window.sniperAPI?.toggleBrowser());
     const lastShortcutAt = new Map();

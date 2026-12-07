@@ -27,4 +27,43 @@ function targetTextMatches(text, keyword) {
   return Boolean(parts.variant && main && actual.includes(main) && actual.includes(normalizeSearchText(parts.variant)));
 }
 
-module.exports = { normalizeSearchText, splitTargetKeyword, targetTextMatches };
+function rankProductCandidates(candidates, keyword) {
+  const parts = splitTargetKeyword(keyword);
+  const full = normalizeSearchText(parts.full);
+  const main = normalizeSearchText(parts.main);
+  const variant = normalizeSearchText(parts.variant);
+  const ranked = [];
+
+  for (const candidate of Array.isArray(candidates) ? candidates : []) {
+    const title = String(candidate?.title || '').trim();
+    const titleParts = splitTargetKeyword(title);
+    const normalizedTitleMain = normalizeSearchText(titleParts.main);
+    const normalizedTitleVariant = normalizeSearchText(titleParts.variant);
+    // Search pages often return one product URL per character. A broad card
+    // wrapper can mention the requested character elsewhere; reject a card
+    // whose own title clearly identifies a different character variant.
+    const sameProductFamily = main && normalizedTitleMain &&
+      (normalizedTitleMain.includes(main) || main.includes(normalizedTitleMain));
+    if (variant && titleParts.variant && sameProductFamily && normalizedTitleVariant !== variant) continue;
+
+    const searchText = String(candidate?.searchText || '');
+    const imageText = String(candidate?.imageText || '');
+    const cardText = String(candidate?.cardText || '');
+    const titleText = normalizeSearchText(title);
+    const score = full && titleText.includes(full) ? 100
+      : targetTextMatches(title, keyword) ? 90
+        : targetTextMatches(imageText, keyword) ? 80
+          : targetTextMatches(cardText, keyword) ? 70
+            : targetTextMatches(searchText, keyword) ? 60
+              : targetTextMatches(`${title} ${imageText} ${cardText} ${searchText}`, keyword) ? 50
+                : 0;
+    if (score) ranked.push({ candidate, score });
+  }
+
+  if (!ranked.length) return { candidate: null, ambiguous: false, matches: [] };
+  const bestScore = Math.max(...ranked.map((item) => item.score));
+  const matches = ranked.filter((item) => item.score === bestScore).map((item) => item.candidate);
+  return { candidate: matches.length === 1 ? matches[0] : null, ambiguous: matches.length > 1, matches };
+}
+
+module.exports = { normalizeSearchText, rankProductCandidates, splitTargetKeyword, targetTextMatches };

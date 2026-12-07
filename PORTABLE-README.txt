@@ -2,7 +2,7 @@
 
 啟動方式
 --------
-1. 將 ZIP 中完整的「駭客龍購物幫手-portable」資料夾解壓縮。
+1. 將 ZIP 中完整的「ShoppingHelper-portable」資料夾解壓縮。
 2. 將資料夾放在可寫入的位置（例如桌面）。
 3. 雙擊 start.bat。無需安裝 Node.js、npm、Chrome 或 Edge。
 

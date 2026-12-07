@@ -496,6 +496,22 @@ async function main() {
   assert.ok(toolbarGeometry.viewportTop >= toolbarGeometry.toolbarBottom - 1, 'web contents viewport overlaps the native address toolbar');
   assert.ok(toolbarGeometry.bounds && ['x','y','width','height'].every((key) => Math.abs(toolbarGeometry.bounds[key] - toolbarGeometry.viewport[key]) <= 2), 'WebContentsView bounds do not match the toolbar-separated viewport');
   assert.equal(await storeForToolbar.locator('#mock-top-banner').evaluate((element) => Math.round(element.getBoundingClientRect().top)), 0, 'store page top banner is shifted/covered by browser controls');
+  const plainWheel = await storeForToolbar.evaluate(() => {
+    const event = new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true });
+    document.dispatchEvent(event);
+    return { defaultPrevented: event.defaultPrevented, zoom: window.devicePixelRatio };
+  });
+  assert.equal(plainWheel.defaultPrevented, false, 'ordinary wheel scrolling was intercepted by the zoom handler');
+  assert.equal((await page.evaluate(() => window.sniperAPI.getBrowserInfo())).zoomFactor, 1, 'ordinary wheel scrolling changed page zoom');
+  const ctrlWheel = await storeForToolbar.evaluate(() => {
+    const event = new WheelEvent('wheel', { deltaY: -120, ctrlKey: true, bubbles: true, cancelable: true });
+    document.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  assert.equal(ctrlWheel, true, 'Ctrl+wheel event was not captured by the browser zoom handler');
+  await waitFor(async () => (await page.evaluate(() => window.sniperAPI.getBrowserInfo())).zoomFactor === 1.1, 'Ctrl+wheel zoom-in updates embedded webContents');
+  await page.evaluate(() => window.sniperAPI.browserZoom(1));
+  await waitFor(async () => (await page.evaluate(() => window.sniperAPI.getBrowserInfo())).zoomFactor === 1, 'reset embedded zoom after the Ctrl+wheel test');
   await storeForToolbar.locator('#toolbar-next').click();
   assert.equal(await page.locator('#shopToolbar').isVisible(), true, 'native browser toolbar disappeared during page navigation');
   await waitFor(async () => (await page.locator('#shopAddress').inputValue()).includes('/toolbar-destination'), 'address bar stays present and updates after navigation');

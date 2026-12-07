@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>
+  * { box-sizing:border-box }
+  body { margin:0; padding:2px 4px 6px; background:transparent; font:13px "Segoe UI",sans-serif; color:#303134 }
+  [role=group] { height:46px; display:flex; align-items:center; justify-content:space-between; gap:5px; padding:0 10px;
+    background:white; border:1px solid #dadce0; border-radius:13px; box-shadow:0 2px 4px #20212438; transition:opacity 140ms ease }
+  .fading { opacity:0 }
+  output { min-width:38px; text-align:center; font-variant-numeric:tabular-nums }
+  button { height:29px; min-width:32px; border:1px solid #dadce0; border-radius:8px; background:white; color:inherit; cursor:pointer }
+  button:last-child { padding:0 9px }
+  button:hover { background:#f1f3f4 }
+</style>
+<title>網頁縮放</title>
+<div role="group" aria-label="網頁縮放">
+  <output>100%</output>
+  <button type="button" data-action="out" aria-label="縮小">−</button>
+  <button type="button" data-action="in" aria-label="放大">+</button>
+  <button type="button" data-action="reset">重設</button>
+</div>
+</html>

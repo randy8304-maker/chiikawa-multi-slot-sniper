@@ -4,9 +4,11 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { URL } = require('url');
 const { classifyProductAvailability, isRetryableAvailabilityError, retryDelayMs, shouldReloadAfterRetry, verificationPollDelayMs } = require('./retry-policy');
-const { splitTargetKeyword, targetTextMatches } = require('./product-match');
+const { rankProductCandidates, splitTargetKeyword, targetTextMatches } = require('./product-match');
 const { createAiAssistant } = require('./ai-assistant');
+const { createZoomPopover } = require('./zoom-popover');
 const { createDiscordErrorReporter } = require('./discord-error-reporter');
+const { isNaganoMarketHost, isNaganoMarketCartPage, isNaganoMarketTermsCheckbox, isNaganoMarketCheckoutControl } = require('./nagano-market');
 
 const APP_DISPLAY_NAME = '駭客龍購物幫手';
 const discordErrorReporter = createDiscordErrorReporter();
@@ -22,6 +24,7 @@ const SHOP_PARTITION = 'persist:chiikawa-storefront';
 let mainWindow;
 let shopWindow;
 let shopView;
+let zoomPopover;
 let shopViewVisible = true;
 let shopPopupWindow;
 let shopSession;
@@ -82,12 +85,16 @@ function setStoreZoom(value) {
     if (!contents || contents.isDestroyed()) continue;
     try {
       contents.setZoomFactor(storeZoomFactor);
-      contents.executeJavaScript(`window.dispatchEvent(new CustomEvent('__harrisonZoomChanged', { detail: ${storeZoomFactor} }));`).catch(() => {});
     } catch (_) {}
   }
   persistAppConfig();
   emitBrowserToolbarState();
+  showZoomPopover();
   return storeZoomFactor;
+}
+
+function showZoomPopover() {
+  if (browserPaneVisible && !helpDialogOpen && !errorExportDialogOpen) zoomPopover?.show(storeZoomFactor);
 }
 
 function handleZoomCommand(commandUrl) {
@@ -271,14 +278,19 @@ function createWindow() {
     backgroundColor: '#090d16',
     autoHideMenuBar: true,
     webPreferences: {
+      additionalArguments: ['--helper-version=' + require('./package.json').version],
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false
     }
   });
+  zoomPopover = createZoomPopover(mainWindow, registerShortcutKeys, action => {
+    setStoreZoom(action === 'reset' ? 1 : storeZoomFactor + (action === 'in' ? 0.1 : -0.1));
+  });
   mainWindow.loadFile(path.join(__dirname, 'index.html'));
   mainWindow.webContents.on('did-finish-load', updateShopViewBounds);
   mainWindow.on('closed', () => {
+    zoomPopover = null;
     shopPopupWindow = null;
     shopView = null;
     shopWindow = null;
@@ -348,7 +360,7 @@ function emitStatus(payload) {
 }
 
 async function updateShopViewBounds() {
-  if (!shopView || shopView.webContents.isDestroyed() || !mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   shopBoundsRevision += 1;
   if (shopBoundsUpdateInProgress) {
     shopBoundsUpdatePending = true;
@@ -359,7 +371,7 @@ async function updateShopViewBounds() {
     do {
       shopBoundsUpdatePending = false;
       const revision = shopBoundsRevision;
-      if (!shopView || shopView.webContents.isDestroyed() || !mainWindow || mainWindow.isDestroyed()) return;
+      if (!mainWindow || mainWindow.isDestroyed()) return;
       const bounds = await mainWindow.webContents.executeJavaScript(`(() => {
         const pane = document.getElementById('shopViewport');
         if (!pane) return null;
@@ -375,7 +387,9 @@ async function updateShopViewBounds() {
         shopBoundsUpdatePending = true;
         continue;
       }
-      if (!bounds || !shopView || shopView.webContents.isDestroyed()) continue;
+      if (!bounds) continue;
+      zoomPopover?.setViewport(bounds);
+      if (!shopView || shopView.webContents.isDestroyed()) continue;
       const current = shopView.getBounds();
       if (current.x !== bounds.x || current.y !== bounds.y || current.width !== bounds.width || current.height !== bounds.height) {
         shopView.setBounds(bounds);
@@ -390,6 +404,7 @@ async function updateShopViewBounds() {
 }
 
 function setShopViewVisibility(visible) {
+  if (!visible) zoomPopover?.hide();
   if (!shopView || shopView.webContents.isDestroyed()) return;
   const nextVisible = Boolean(visible);
   if (shopViewVisible === nextVisible) return;
@@ -399,6 +414,7 @@ function setShopViewVisibility(visible) {
 
 function setBrowserPaneVisible(visible) {
   browserPaneVisible = Boolean(visible);
+  if (!browserPaneVisible) zoomPopover?.hide();
   if (shopView && !shopView.webContents.isDestroyed()) {
     if (!browserPaneVisible) setShopViewVisibility(false);
     else updateShopViewBounds();
@@ -415,6 +431,7 @@ function registerShortcutKeys(contents) {
     if (input.type !== 'keyDown') return;
     const rawKey = String(input.key || '');
     const keyLower = rawKey.toLowerCase();
+    if (keyLower === 'escape') zoomPopover?.hide();
     if ((input.control || input.meta) && !input.alt && ['=', '+', '-', '0'].includes(keyLower)) {
       event.preventDefault();
       if (input.isAutoRepeat) return;
@@ -478,6 +495,12 @@ ipcMain.handle('sniper:browser-reload', () => {
   return true;
 });
 ipcMain.handle('sniper:browser-zoom', (_event, value) => setStoreZoom(value));
+ipcMain.on('sniper:show-zoom', event => {
+  if (event.sender === mainWindow?.webContents) showZoomPopover();
+});
+ipcMain.on('sniper:hide-zoom', event => {
+  if (event.sender === mainWindow?.webContents) zoomPopover?.hide();
+});
 ipcMain.handle('sniper:browser-bookmark-toggle', () => {
   const contents = shopContents();
   const url = contents?.getURL() || '';
@@ -721,6 +744,17 @@ function installNavigationLayerFix(contents) {
   contents.executeJavaScript(`(() => {
     if (window.__sniperNavigationLayerFix) return;
     window.__sniperNavigationLayerFix = true;
+    let lastZoomWheelAt = 0;
+    document.addEventListener('wheel', (event) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const now = Date.now();
+      if (now - lastZoomWheelAt < 65) return;
+      lastZoomWheelAt = now;
+      const delta = event.deltaY < 0 ? 0.1 : -0.1;
+      try { window.open('harrison-zoom://step?delta=' + encodeURIComponent(String(delta))); } catch (_) {}
+    }, { capture: true, passive: false });
     const active = new Map();
     const read = (element, property) => ({ value: element.style.getPropertyValue(property), priority: element.style.getPropertyPriority(property) });
     const restore = (element, property, saved) => saved.value ? element.style.setProperty(property, saved.value, saved.priority) : element.style.removeProperty(property);
@@ -777,6 +811,12 @@ function ensureShopWindow(origin) {
     shopView.setVisible(shopViewVisible);
     shopView.webContents.on('focus', () => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sniper:dismiss-settings');
+    });
+    shopView.webContents.on('input-event', (_event, input) => {
+      if (input.type === 'mouseDown' || input.type === 'touchStart') zoomPopover?.hide();
+    });
+    shopView.webContents.on('did-start-navigation', event => {
+      if (event.isMainFrame) zoomPopover?.hide();
     });
     shopWindow = {
       get webContents() {
@@ -1070,18 +1110,12 @@ function selectMatchingProduct(cards, keyword, origin) {
     byPath.set(parsed.pathname, item);
   }
 
-  const matches = Array.from(byPath.values()).filter((card) => targetTextMatches(card.searchText, keyword));
-  if (matches.length === 0) return null;
-
-  const exactTitle = matches.filter((card) => targetTextMatches(card.title, keyword));
-  const ranked = exactTitle.length ? exactTitle : matches;
-  if (ranked.length > 1) {
-    const uniqueTitles = new Set(ranked.map((card) => normalizeText(card.title || card.searchText)));
-    if (uniqueTitles.size > 1) {
-      throw new Error(`找到多個符合「${keyword}」的商品，請把關鍵字寫得更完整，程式沒有加購任何商品。`);
-    }
+  const ranking = rankProductCandidates(Array.from(byPath.values()), keyword);
+  if (!ranking.candidate && ranking.ambiguous) {
+    const choices = ranking.matches.slice(0, 5).map((card) => `${card.title || card.searchText} (${card.href})`).join('；');
+    throw new Error(`找到多個同等符合「${keyword}」的商品：${choices}。請補上款式或更完整名稱；程式沒有加購任何商品。`);
   }
-  return ranked[0];
+  return ranking.candidate;
 }
 
 async function inspectProductPage(keyword, retryCount = 0, variantHint = null) {
@@ -2073,7 +2107,11 @@ async function readCartSnapshotWithRetry(expectedItems = []) {
 
 async function readCartPageSnapshot(expectedItems = []) {
   if (!shopContents()) throw new Error('商店視窗已關閉');
+  const currentUrl = new URL(shopContents().getURL());
+  const naganoCartRoute = isNaganoMarketCartPage(currentUrl.hostname, currentUrl.pathname, '購物車');
   const snapshot = await shopContents().executeJavaScript(`(async () => {
+      const isNaganoMarketHost = ${isNaganoMarketHost.toString()};
+      const isNaganoMarketCartPage = ${isNaganoMarketCartPage.toString()};
       const expected = ${JSON.stringify(expectedItems.map((item) => ({ title: item.title || item.keyword || '', quantity: (Number(item.baselineQuantity) || 0) + (Number(item.quantity) || 0) })))};
       const bodyText = (document.body?.innerText || '').trim();
       const normalize = (value) => String(value || '').normalize('NFKC').toLocaleLowerCase().replace(/[\\s\\u3000]+/g, '');
@@ -2144,7 +2182,8 @@ async function readCartPageSnapshot(expectedItems = []) {
         items.push({ title, productTitle: title, variantTitle, options: variantTitle ? [variantTitle] : [], searchText: rowText, quantity: Number(quantityField?.value || quantityMatch?.[1] || 1), variantId: String(variantId), href: href.pathname, key: String(cartLineKey), explicitSoldOut: soldOut, hasRemoveAction: Boolean(removeAction), removeActionLabel: removeAction?.getAttribute('aria-label') || removeAction?.innerText || '' });
       }
       const empty = /カート(?:には?|の中に).{0,30}(?:商品が?ありません|商品はありません|何も入っていません)|カートは空|カートに何も入っていません|your cart is empty|購物車.*(?:空|沒有商品)/i.test(bodyText);
-      const cartPage = /カート|cart/i.test(document.title + ' ' + bodyText.slice(0, 400));
+      const cartPage = /カート|cart/i.test(document.title + ' ' + bodyText.slice(0, 400)) ||
+        (isNaganoMarketCartPage(location.hostname, location.pathname, document.title + ' ' + bodyText.slice(0, 400)) && ${naganoCartRoute});
       return { ok: cartPage, empty, itemCount: items.reduce((sum, item) => sum + item.quantity, 0), items, bodyText: bodyText.slice(0, 2500) };
     })()`);
   if (!snapshot.ok) throw new Error('商店購物車頁無法讀取，請確認登入狀態或手動查看購物車。');
@@ -2457,7 +2496,12 @@ async function shouldUseChiikawaMarketButtonFallback(origin) {
 
 async function advanceCartToCheckout() {
   if (!shopContents()) return { ok: false, reason: '商店視窗已關閉' };
+  const cartUrl = new URL(shopContents().getURL());
+  const naganoCartRoute = isNaganoMarketCartPage(cartUrl.hostname, cartUrl.pathname, '購物車');
   const attempt = () => shopContents().executeJavaScript(`(() => {
+    const isNaganoMarketHost = ${isNaganoMarketHost.toString()};
+    const isNaganoMarketTermsCheckbox = ${isNaganoMarketTermsCheckbox.toString()};
+    const isNaganoMarketCheckoutControl = ${isNaganoMarketCheckoutControl.toString()};
     const visible = (el) => {
       const rect = el.getBoundingClientRect();
       const style = getComputedStyle(el);
@@ -2466,13 +2510,17 @@ async function advanceCartToCheckout() {
     const labelOf = (box) => Array.from(box.labels || []).map((label) => label.innerText || label.textContent || '').join(' ') || box.closest('label')?.innerText || box.parentElement?.innerText || '';
     const consent = Array.from(document.querySelectorAll('input[type="checkbox"]')).find((box) => {
       const label = labelOf(box);
-      return visible(box) && (/同意しました/i.test(label) || (/同意の上|agree|consent/i.test(label) && /規約|利用|terms|policy|agreement/i.test(label)));
+      return visible(box) && (/同意しました/i.test(label) || (/同意の上|agree|consent/i.test(label) && /規約|利用|terms|policy|agreement/i.test(label)) ||
+        (${naganoCartRoute} && isNaganoMarketTermsCheckbox(location.hostname, location.pathname, box.id, label)));
     });
     if (consent && !consent.checked) {
       consent.click();
     }
     const selectors = 'button[name="checkout"],input[name="checkout"],button[data-testid*="checkout" i],a[href*="/checkout" i],form[action*="/checkout" i] button[type="submit"],form[action*="/checkout" i] input[type="submit"]';
     const controls = Array.from(document.querySelectorAll(selectors)).filter(visible);
+    if (${naganoCartRoute}) {
+      controls.push(...Array.from(document.querySelectorAll('button#checkout,input#checkout,button[name="checkout"],input[name="checkout"]')).filter(visible));
+    }
     const textMatch = Array.from(document.querySelectorAll('button,[role="button"],a')).filter(visible).filter((el) => /^(レジに進む|レジへ進む|チェックアウト|ご購入手続きへ|購入手続きへ|ご注文手続きへ|checkout|結帳|前往結帳)$/i.test((el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim()));
     const pocketGuestCheckout = location.hostname.toLowerCase().endsWith('chiikawa-pocket-goods-store.com')
       ? Array.from(document.querySelectorAll('button,[role="button"],a')).filter(visible).filter((el) => /^ゲスト購入する(?:$|\\s|※)/i.test((el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim()))
@@ -2480,7 +2528,11 @@ async function advanceCartToCheckout() {
     const pocketCartPurchase = location.hostname.toLowerCase().endsWith('chiikawa-pocket-goods-store.com') && /\\/cart\\/?$/i.test(location.pathname)
       ? Array.from(document.querySelectorAll('button,[role="button"],a')).filter(visible).filter((el) => /^購入する$/i.test((el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim()))
       : [];
-    const control = [...controls, ...textMatch, ...pocketGuestCheckout, ...pocketCartPurchase].find((el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+    const naganoCheckout = ${naganoCartRoute}
+      ? Array.from(document.querySelectorAll('button,input[type="submit"],[role="button"]')).filter(visible).filter((el) =>
+          isNaganoMarketCheckoutControl(location.hostname, location.pathname, el.id, el.name, (el.innerText || el.value || el.getAttribute('aria-label') || '').trim()))
+      : [];
+    const control = [...controls, ...textMatch, ...pocketGuestCheckout, ...pocketCartPurchase, ...naganoCheckout].find((el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true');
     if (!control) {
       const disabled = [...controls, ...textMatch].length > 0;
       return { ok: false, reason: disabled ? '結帳按鈕仍未啟用或還有必填項目' : '找不到明確的結帳按鈕', consentChecked: Boolean(consent?.checked) };
@@ -2863,12 +2915,14 @@ async function findShopifyProductJson(origin, keyword, catalogCache) {
     return searchText.includes(key) || Boolean(keywordParts.variant && mainKey && searchText.includes(mainKey));
   });
   const candidates = ranked.length ? ranked : result.products;
-  if (ranked.length > 1) {
-    const exact = ranked.filter((item) => normalizeText(item.title).includes(key));
-    if (exact.length) ranked.splice(0, ranked.length, ...exact);
+  const ranking = rankProductCandidates(candidates, keyword);
+  if (!ranking.candidate && ranking.ambiguous) {
+    const choices = ranking.matches.slice(0, 5).map((item) => `${item.title || item.handle} (${item.href})`).join('；');
+    throw new Error(`Shopify 搜尋找到多個同等符合「${keyword}」的商品：${choices}。請補上款式或更完整名稱；程式沒有加購任何商品。`);
   }
-  const uniqueTitles = new Set(ranked.map((item) => normalizeText(item.title || item.searchText)));
-  if (uniqueTitles.size > 1) throw new Error(`找到多個符合「${keyword}」的商品，請把關鍵字寫得更完整，程式沒有加購任何商品。`);
+  if (ranking.candidate) {
+    candidates.splice(0, candidates.length, ranking.candidate);
+  }
   const candidate = candidates[0];
   let productData;
   try {
