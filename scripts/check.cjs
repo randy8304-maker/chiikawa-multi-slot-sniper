@@ -3,6 +3,7 @@
 const { spawnSync } = require('node:child_process');
 const files = ['main.js', 'preload.js', 'ai-assistant.js', 'ai-assistant.test.js', 'sound-pack.js', 'sound-pack.test.js', 'url-bookmarks.js', 'url-bookmarks.test.js', 'discord-error-reporter.js', 'discord-error-reporter.test.js', 'product-match.js', 'retry-policy.js', 'nagano-market.js', 'nagano-market.test.js', 'server.js', 'mock-store.e2e.cjs'];
 files.push('zoom-popover.js', 'zoom-popover-preload.js');
+files.push('pocket-cart.js', 'pocket-cart.test.js', 'store-interaction.js', 'store-interaction.test.js', 'scripts/verify-live-carts.cjs');
 let failed = false;
 for (const file of files) {
   process.stdout.write(`Checking ${file}...\n`);

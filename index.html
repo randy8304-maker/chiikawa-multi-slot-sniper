@@ -490,10 +490,10 @@
     let soundRunToken = 0;
     let soundCountdownTimers = [];
     function clearSoundCountdown() { soundRunToken++; soundCountdownTimers.forEach(clearTimeout); soundCountdownTimers = []; }
-    startBtn.addEventListener('click', () => {
+    function startSoundCountdown(scheduledAt) {
       clearSoundCountdown();
+      soundPack?.beginRun();
       const token = soundRunToken;
-      const scheduledAt = timerEnabled && runDate.value && runTime.value ? new Date(`${runDate.value}T${runTime.value}`).getTime() : null;
       if (scheduledAt && scheduledAt - Date.now() > 0) {
         const began = scheduledAt - Date.now();
         for (const seconds of [10, 5, 4, 3, 2, 1]) {
@@ -502,10 +502,14 @@
         }
         soundCountdownTimers.push(setTimeout(() => { if (token === soundRunToken) soundPack?.play('start'); }, began));
       } else soundPack?.play('start');
-    }, { capture: true });
+    }
     stopBtn.addEventListener('click', clearSoundCountdown);
-    window.sniperAPI?.onStatus((status) => soundPack?.onStatus(status));
-    window.sniperAPI?.onLog(({ msg, level }) => { if (level === 'error' || /加購停止|流程錯誤/.test(msg || '')) soundPack?.play('error'); else if (/已開啟商店結帳頁/.test(msg || '')) soundPack?.play('checkout'); });
+    window.sniperAPI?.onSlots(slots => soundPack?.onSlots(slots));
+    window.sniperAPI?.onStatus(status => {
+      if (status.phase === 'idle') clearSoundCountdown();
+      soundPack?.onStatus(status);
+    });
+    window.sniperAPI?.onLog(({ msg, level }) => { if (level === 'error' || /加購停止|流程錯誤/.test(msg || '')) soundPack?.play('error'); });
 
     const timerPopover = document.getElementById('timerPopover');
     const cardPopover = document.getElementById('cardPopover');
@@ -814,6 +818,7 @@
         scheduledAt = localDateTime.getTime();
       }
       saveLastInputs();
+      startSoundCountdown(scheduledAt);
       window.sniperAPI.start({
         siteUrl,
         targetQty,

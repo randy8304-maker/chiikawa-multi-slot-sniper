@@ -18,6 +18,8 @@
     let on = enabled;
     let level = Math.max(0, Math.min(1, Number(volume) || 0));
     let current = null;
+    let terminalCue = null;
+    let protectedAudio = null;
     const pool = new Map();
     const reported = new Set();
     const lastByEvent = new Map();
@@ -55,9 +57,21 @@
         for (const file of Array.isArray(entry) ? entry : [entry]) getAudio(file);
       }
     }
-    function setEnabled(value) { on = Boolean(value); try { storage?.setItem('chiikawa-sound-enabled', on ? '1' : '0'); } catch (_) {} if (on) preload(); return on; }
+    function setEnabled(value) {
+      on = Boolean(value);
+      try { storage?.setItem('chiikawa-sound-enabled', on ? '1' : '0'); } catch (_) {}
+      if (on) preload();
+      else if (current) {
+        protectedAudio = null;
+        try { current.pause(); current.currentTime = 0; } catch (_) {}
+        current = null;
+      }
+      return on;
+    }
     function setVolume(value) { level = Math.max(0, Math.min(1, Number(value) / 100)); try { storage?.setItem('chiikawa-sound-volume', String(Math.round(level * 100))); } catch (_) {} for (const audio of pool.values()) audio.volume = level; return Math.round(level * 100); }
-    function play(name) {
+    function play(name, protect = false) {
+      if (protectedAudio && !protectedAudio.ended && !protectedAudio.error) return false;
+      protectedAudio = null;
       if (!on || !choicesFor(name).length) return false;
       if (typeof AudioCtor !== 'function') { notice('目前環境無法播放音效（音訊裝置或 Audio API 不可用）。'); return false; }
       const file = chooseFile(name);
@@ -66,14 +80,23 @@
         const audio = getAudio(file); if (!audio) return false;
         audio.volume = level; audio.currentTime = 0;
         current = audio;
+        if (protect) protectedAudio = audio;
         const result = audio.play();
-        if (result?.catch) result.catch(() => notice(`音效播放遭瀏覽器或系統阻擋：${file}；請點「試聽」解除限制並檢查音量。`));
+        if (result?.catch) result.catch((error) => { if (current !== audio) return; protectedAudio = null; if (error?.name === 'AbortError') return; notice(`音效播放遭瀏覽器或系統阻擋：${file}；請點「試聽」解除限制並檢查音量。`); });
         return true;
-      } catch (_) { notice(`音效播放失敗：${file}；請確認音檔與系統音量。`); return false; }
+      } catch (_) { protectedAudio = null; notice(`音效播放失敗：${file}；請確認音檔與系統音量。`); return false; }
     }
     function countdown(seconds) { return seconds === 10 ? play('pre10') : seconds >= 1 && seconds <= 5 ? play(`count${seconds}`) : false; }
-    function onStatus({ phase } = {}) { if (phase === 'waiting-captcha') play('captcha'); else if (phase === 'checkout') play('checkout'); else if (phase === 'error') play('error'); }
-    return { play, countdown, onStatus, setEnabled, isEnabled: () => on, preload, setVolume, getVolume: () => Math.round(level * 100), basePath };
+    function onStatus({ phase } = {}) { if (phase === 'waiting-captcha') play('captcha'); else if (phase === 'waiting-manual' || phase === 'error') play('error'); }
+    function beginRun() { terminalCue = null; protectedAudio = null; }
+    function onSlots(slots) {
+      const cue = slots.some(s => s.status === '已開啟結帳頁') ? 'checkout'
+        : slots.some(s => s.status === '需要手動登入') ? 'error' : null;
+      if (!cue || terminalCue === cue) return;
+      terminalCue = cue;
+      play(cue, true);
+    }
+    return { play, countdown, onStatus, onSlots, beginRun, setEnabled, isEnabled: () => on, preload, setVolume, getVolume: () => Math.round(level * 100), basePath };
   }
   if (typeof module !== 'undefined' && module.exports) module.exports = { createSoundPack, files };
   else root.SoundPack = { createSoundPack, files };

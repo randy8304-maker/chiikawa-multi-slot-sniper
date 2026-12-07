@@ -117,3 +117,31 @@ test('audio load errors notify renderer without throwing', () => {
   assert.doesNotThrow(() => pack.play('captcha'));
   assert.match(notices.join(' '), /音效檔載入失敗/);
 });
+
+test('checkout and login stops play once, survive idle and lower priority events, and respect mute', () => {
+  const played = [];
+  class Audio {
+    constructor(src) { this.src = src; }
+    play() { played.push(this); }
+    pause() { this.stopped = true; }
+  }
+  const pack = createSoundPack({AudioCtor: Audio, storage: null});
+  const checkout = [{status: '已開啟結帳頁'}];
+  pack.onSlots(checkout);
+  assert.equal(played.length, 0);
+  pack.setEnabled(true);
+  pack.beginRun();
+  pack.onSlots(checkout);
+  pack.onStatus({phase: 'idle'});
+  pack.onSlots(checkout);
+  pack.play('error');
+  assert.equal(played.length, 1);
+  assert.match(played[0].src, /checkout_[123]\.wav$/);
+  assert.ok(!played[0].stopped);
+  pack.setEnabled(false);
+  assert.ok(played[0].stopped);
+  pack.beginRun();
+  pack.setEnabled(true);
+  pack.onSlots([{status: '需要手動登入'}]);
+  assert.match(played[1].src, /error_[123]\.wav$/);
+});

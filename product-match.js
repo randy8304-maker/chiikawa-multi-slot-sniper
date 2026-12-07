@@ -27,6 +27,18 @@ function targetTextMatches(text, keyword) {
   return Boolean(parts.variant && main && actual.includes(main) && actual.includes(normalizeSearchText(parts.variant)));
 }
 
+function sameProductTitle(title, keyword) {
+  const expected = normalizeSearchText(keyword);
+  return Boolean(expected) && normalizeSearchText(title) === expected;
+}
+
+function matchesSelectedVariant(title, keyword, hint, url, selectedId) {
+  if (!hint?.id || !hint.title) return false;
+  const { main, variant } = splitTargetKeyword(keyword);
+  return sameProductTitle(title, main) && sameProductTitle(variant, hint.title) &&
+    new URL(url).searchParams.get('variant') === String(hint.id) && String(selectedId) === String(hint.id);
+}
+
 function rankProductCandidates(candidates, keyword) {
   const parts = splitTargetKeyword(keyword);
   const full = normalizeSearchText(parts.full);
@@ -50,7 +62,7 @@ function rankProductCandidates(candidates, keyword) {
     const imageText = String(candidate?.imageText || '');
     const cardText = String(candidate?.cardText || '');
     const titleText = normalizeSearchText(title);
-    const score = full && titleText.includes(full) ? 100
+    const score = sameProductTitle(title, keyword) ? 110 : full && titleText.includes(full) ? 100
       : targetTextMatches(title, keyword) ? 90
         : targetTextMatches(imageText, keyword) ? 80
           : targetTextMatches(cardText, keyword) ? 70
@@ -66,4 +78,4 @@ function rankProductCandidates(candidates, keyword) {
   return { candidate: matches.length === 1 ? matches[0] : null, ambiguous: matches.length > 1, matches };
 }
 
-module.exports = { normalizeSearchText, rankProductCandidates, splitTargetKeyword, targetTextMatches };
+module.exports = { normalizeSearchText, rankProductCandidates, splitTargetKeyword, targetTextMatches, sameProductTitle, matchesSelectedVariant };

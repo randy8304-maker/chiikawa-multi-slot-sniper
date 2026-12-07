@@ -16,7 +16,7 @@ try {
   fs.mkdirSync(appDir);
   for (const file of ['start.bat', 'PORTABLE-README.txt', 'package.json', 'index.html', 'main.js', 'preload.js',
     'server.js', 'ai-assistant.js', 'discord-error-reporter.js', 'sound-pack.js', 'url-bookmarks.js',
-    'product-match.js', 'retry-policy.js', 'nagano-market.js', 'zoom-popover.js', 'zoom-popover.html', 'zoom-popover-preload.js']) {
+    'product-match.js', 'retry-policy.js', 'nagano-market.js', 'pocket-cart.js', 'store-interaction.js', 'zoom-popover.js', 'zoom-popover.html', 'zoom-popover-preload.js']) {
     fs.copyFileSync(path.join(root, file), path.join(appDir, file));
   }
   const assets = execFileSync('git', ['ls-files', '-z', '--', 'assets'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
