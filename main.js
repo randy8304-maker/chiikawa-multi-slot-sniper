@@ -867,7 +867,7 @@ function ensureShopWindow(origin) {
   return shopWindow;
 }
 
-async function checkShopResponse() {
+async function checkShopResponse(read) {
   if (lastShop429) {
     const response = lastShop429;
     lastShop429 = null;
@@ -878,7 +878,7 @@ async function checkShopResponse() {
     throw err;
   }
   if (!shopWindow || shopWindow.isDestroyed()) throw new Error('商店視窗已關閉');
-  const pageText = await shopWindow.webContents.executeJavaScript(
+  const pageText = await (read || (script => shopWindow.webContents.executeJavaScript(script)))(
     '(document.body ? document.body.innerText : "").slice(0, 2000)'
   );
   if (/too many requests|http\s*429|請求過多/i.test(pageText)) {
@@ -888,11 +888,11 @@ async function checkShopResponse() {
   }
 }
 
-async function inspectCaptchaPage() {
+async function inspectCaptchaPage(read) {
   const contents = shopContents();
   if (!contents) return { isCaptcha: false };
   try {
-    return await contents.executeJavaScript(`(() => {
+    return await (read || (script => contents.executeJavaScript(script)))(`(() => {
       const title = document.title || '';
       const url = location.href;
       const text = (document.body?.innerText || '').slice(0, 12000);
@@ -906,15 +906,16 @@ async function inspectCaptchaPage() {
       const isCaptcha = !hasChallengeToken && (challengeText || providerFrame || widget || challengeRoute);
       return { isCaptcha, title, url, excerpt: isCaptcha ? text.slice(0, 180) : '' };
     })()`);
-  } catch (_) {
+  } catch (error) {
+    if (read) throw error;
     return { isCaptcha: false };
   }
 }
 
-async function waitForCaptchaToClear() {
+async function waitForCaptchaToClear(read, onPause) {
   let announced = false;
   while (!stopFlag) {
-    const captcha = await inspectCaptchaPage();
+    const captcha = await inspectCaptchaPage(read);
     if (!captcha.isCaptcha) {
       if (announced) {
         emitLog('驗證頁已解除，接續原購物流程。', 'success');
@@ -924,6 +925,7 @@ async function waitForCaptchaToClear() {
     }
     if (!announced) {
       announced = true;
+      onPause?.();
       emitLog('偵測到驗證碼，請手動完成驗證；程式已安全暫停，不會點擊驗證或其他頁面按鈕。完成後會自動接續，按 F9 可停止。', 'warn');
       emitStatus({ phase: 'waiting-captcha' });
     }
@@ -936,10 +938,10 @@ async function waitForCaptchaToClear() {
   throw error;
 }
 
-async function inspectQueuePage() {
+async function inspectQueuePage(read) {
   if (!shopWindow || shopWindow.isDestroyed()) return { isQueue: false };
   try {
-    return await shopWindow.webContents.executeJavaScript(`(() => {
+    return await (read || (script => shopWindow.webContents.executeJavaScript(script)))(`(() => {
       const text = (document.body?.innerText || '').slice(0, 12000);
       const title = document.title || '';
       const haystack = (title + '\\n' + text).normalize('NFKC').toLocaleLowerCase();
@@ -948,16 +950,17 @@ async function inspectQueuePage() {
       const isQueue = signals.some((signal) => haystack.includes(signal)) || (routeHint && ['please wait', 'お待ち', '順番', 'queue', 'waiting'].some((signal) => haystack.includes(signal)));
       return { isQueue, title, url: location.href, excerpt: isQueue ? text.slice(0, 180) : '' };
     })()`);
-  } catch (_) {
+  } catch (error) {
+    if (read) throw error;
     return { isQueue: false };
   }
 }
 
-async function waitForQueueToClear() {
+async function waitForQueueToClear(read, onPause) {
   let announced = false;
   while (!stopFlag) {
-    await waitForCaptchaToClear();
-    const queue = await inspectQueuePage();
+    await waitForCaptchaToClear(read, onPause);
+    const queue = await inspectQueuePage(read);
     if (!queue.isQueue) {
       if (announced) {
         emitLog('商店排隊已結束，接續核對商品。', 'success');
@@ -967,6 +970,7 @@ async function waitForQueueToClear() {
     }
     if (!announced) {
       announced = true;
+      onPause?.();
       emitLog('偵測到商店排隊等待畫面；保留目前頁面、不重新整理，等待商店放行。按「停止」可取消。', 'warn');
       if (isRunning) emitStatus({ phase: 'waiting-queue' });
     }
@@ -983,6 +987,87 @@ function requireShoppingPage() {
   const displayed = terminalPage(shopContents()?.getURL());
   const terminal = displayed === 'checkout' ? displayed : runTerminal || displayed;
   if (terminal) throw Object.assign(new Error('已抵達' + (terminal === 'cart' ? '購物車' : '結帳頁') + '，購物操作已停止。'), { code: 'TERMINAL_PAGE', terminal });
+}
+
+// Read the committed main frame directly. webContents.executeJavaScript may wait
+// for the load event, including unrelated scripts and images.
+async function readProductFrame(contents, script) {
+  requireShoppingPage();
+  if (stopFlag) throw new Error('商品頁核對已手動停止。');
+  let timer;
+  try {
+    const deadline = Date.now() + 4000;
+    return await Promise.race([
+      contents.mainFrame.executeJavaScript(script),
+      new Promise((_, reject) => {
+        timer = setInterval(() => {
+          if (stopFlag || contents.isDestroyed() || Date.now() >= deadline) {
+            reject(new Error(stopFlag ? '商品頁核對已手動停止。' : '商品頁 DOM 讀取逾時或視窗已關閉。'));
+          }
+        }, 150);
+      })
+    ]);
+  } finally { clearInterval(timer); }
+}
+
+async function openMatchedProduct(url, forceReload = false) {
+  const target = new URL(url);
+  const contents = shopContents();
+  const read = script => readProductFrame(contents, script);
+  const reuse = !forceReload && contents.getURL() === target.href;
+  emitLog('商品頁導航：' + (reuse ? '沿用相同網址' : '開啟目標網址') + '，等待商品標題或表單。', 'info');
+  await waitForQueueToClear(read); // Includes the CAPTCHA guard before leaving the current page.
+  requireShoppingPage();
+  if (stopFlag) throw new Error('商品頁核對已手動停止。');
+  const previousTimeOrigin = forceReload && contents.getURL() === target.href ? await read('performance.timeOrigin') : null;
+  let failure;
+  if (!reuse) {
+    lastShop429 = null;
+    contents.loadURL(target.href).catch(error => { failure = error; });
+  }
+  const started = Date.now();
+  let deadline = started + 20000;
+  let nextLog = started + 3000;
+  let stage = '等待目標頁提交';
+  const productPath = pathname => pathname.replace(/^\/(?:[a-z]{2}(?:-[a-z]{2,4})?)\/(?=products?\/)/i, '/').replace(/\/$/, '');
+  while (Date.now() < deadline && !stopFlag) {
+    requireShoppingPage();
+    if (lastShop429) await checkShopResponse(read);
+    if (failure && failure.code !== 'ERR_ABORTED' && failure.errno !== -3) throw failure;
+    try {
+      const state = await read(`(() => ({
+        href: location.href,
+        timeOrigin: performance.timeOrigin,
+        ready: Boolean(document.querySelector('h1,[itemprop="name"]')?.textContent.trim() ||
+          document.querySelector('form[action*="/cart/add"] [name="id"]'))
+      }))()`);
+      const current = new URL(state.href);
+      const hit = current.origin === target.origin && productPath(current.pathname) === productPath(target.pathname) &&
+        (!target.searchParams.has('variant') || current.searchParams.get('variant') === target.searchParams.get('variant'));
+      stage = hit ? '已抵達目標網址，等待商品 DOM' : '等待目標網址或商店重新導向';
+      // Queue and CAPTCHA waits may be intentionally long. Charge only normal
+      // navigation time to the deadline while those guards wait for a person.
+      const beforeGuard = Date.now();
+      let paused = false;
+      await waitForQueueToClear(read, () => { paused = true; });
+      if (paused) deadline += Date.now() - beforeGuard;
+      if (hit && state.ready && previousTimeOrigin !== state.timeOrigin && contents.getURL() === state.href && !paused) {
+        await checkShopResponse(read);
+        requireShoppingPage();
+        emitLog('商品頁 DOM 已就緒（' + (Date.now() - started) + ' ms），開始核對。', 'success');
+        return;
+      }
+    } catch (error) {
+      // A redirect may dispose the old frame between the URL check and the read.
+      if (!/disposed|destroyed|detached|context.*gone|navigation/i.test(error.message) || contents.isDestroyed()) throw error;
+    }
+    if (Date.now() >= nextLog) {
+      emitLog('商品頁導航：' + stage + '（' + Math.round((Date.now() - started) / 1000) + ' 秒）。', 'info');
+      nextLog = Date.now() + 3000;
+    }
+    await waitWithStop(200);
+  }
+  throw new Error(stopFlag ? '商品頁核對已手動停止。' : '商品頁導航逾時：' + stage + '。');
 }
 
 async function navigateShop(url, { forceReload = false, start = false } = {}) {
@@ -1090,11 +1175,11 @@ function selectMatchingProduct(cards, keyword, origin) {
   return ranking.candidate;
 }
 
-async function resolveProductOption(product, keyword) {
+async function resolveProductOption(product, keyword, read) {
   const { main, variant } = splitTargetKeyword(keyword);
   if (!variant || !sameProductTitle(product.title, main)) return null;
   const url = new URL(product.url);
-  const variants = await shopContents().executeJavaScript(`(async () => {
+  const variants = await read(`(async () => {
     if (!window.Shopify?.routes?.root) return [];
     const endpoint = new URL(location.pathname.replace(/\\/$/, '') + '.js', location.origin);
     const response = await fetch(endpoint, { signal: AbortSignal.timeout(1600) });
@@ -1107,7 +1192,8 @@ async function resolveProductOption(product, keyword) {
   return options[0];
 }
 
-async function inspectProductPage(keyword, retryCount = 0, variantHint = null) {
+async function inspectProductPage(keyword, retryCount = 0, variantHint = null, bounded = false) {
+  const read = script => bounded ? readProductFrame(shopContents(), script) : shopContents().executeJavaScript(script);
   requireShoppingPage();
   if (!shopWindow || shopWindow.isDestroyed()) throw new Error('商店視窗已關閉');
   const pageHost = new URL(shopWindow.webContents.getURL()).hostname.toLowerCase();
@@ -1118,7 +1204,7 @@ async function inspectProductPage(keyword, retryCount = 0, variantHint = null) {
       // This store is a Next.js storefront, not a Shopify theme. Keep its
       // inspection scoped to the actual product page; walking every node,
       // iframe and shadow root can fail on its client-rendered component tree.
-      product = await shopWindow.webContents.executeJavaScript(`(() => {
+      product = await read(`(() => {
         try {
         const clean = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
         const normalized = (value) => clean(value).normalize('NFKC').toLocaleLowerCase();
@@ -1180,7 +1266,7 @@ async function inspectProductPage(keyword, retryCount = 0, variantHint = null) {
         }
       })()`);
     } else {
-      product = await shopWindow.webContents.executeJavaScript(`(() => {
+      product = await read(`(() => {
     try {
     const title = (document.querySelector('h1')?.innerText || document.title || '').trim();
     const addPattern = /カート.{0,8}(?:入れる|追加)|(?:入れる|追加).{0,8}カート|add to cart|add to bag|加入購物車|加入購物袋/i;
@@ -1335,7 +1421,7 @@ async function inspectProductPage(keyword, retryCount = 0, variantHint = null) {
   } catch (error) {
     if (isPocketStore && retryCount < 5 && shopWindow && !shopWindow.isDestroyed()) {
       await sleep(200 * (retryCount + 1));
-      return inspectProductPage(keyword, retryCount + 1, variantHint);
+      return inspectProductPage(keyword, retryCount + 1, variantHint, bounded);
     }
     const detail = String(error?.message || error || '').split('\\n')[0].slice(0, 240);
     const wrapped = new Error(`商品頁檢查腳本執行失敗：${detail || '商店頁暫時無法回應'}。請重新整理商品頁後再試。`);
@@ -1346,7 +1432,7 @@ async function inspectProductPage(keyword, retryCount = 0, variantHint = null) {
   if (product?.scriptError) {
     if (isPocketStore && retryCount < 5 && shopWindow && !shopWindow.isDestroyed()) {
       await sleep(200 * (retryCount + 1));
-      return inspectProductPage(keyword, retryCount + 1, variantHint);
+      return inspectProductPage(keyword, retryCount + 1, variantHint, bounded);
     }
     const detail = String(product.scriptError).split('\n').slice(0, 3).join(' | ').slice(0, 360);
     const error = new Error(`商品頁檢查失敗：${detail || '頁面尚未就緒'}。請重新整理後再試。`);
@@ -1365,13 +1451,14 @@ async function inspectProductPage(keyword, retryCount = 0, variantHint = null) {
   product.notYetReleased = availability === 'not-yet-released';
 
   if (!variantHint && !sameProductTitle(product.title, keyword)) {
-    variantHint = await resolveProductOption(product, keyword);
+    variantHint = await resolveProductOption(product, keyword, read);
     if (variantHint && !new URL(product.url).searchParams.has('variant')) {
       const selected = new URL(product.url);
       selected.searchParams.set('variant', variantHint.id);
       if (stopFlag) throw Object.assign(new Error('已停止選款'), { code: 'MANUAL_STOP' });
-      await navigateShop(selected.href);
-      return inspectProductPage(keyword, 0, variantHint);
+      if (bounded) await openMatchedProduct(selected.href);
+      else await navigateShop(selected.href);
+      return inspectProductPage(keyword, 0, variantHint, bounded);
     }
   }
   const expectedVariantMatches = matchesSelectedVariant(product.title, keyword, variantHint, product.url, product.variantId);
@@ -1379,7 +1466,7 @@ async function inspectProductPage(keyword, retryCount = 0, variantHint = null) {
   if ((requestedId && String(product.variantId) !== requestedId) || (!sameProductTitle(product.title, keyword) && !expectedVariantMatches)) {
     if (isPocketStore && retryCount < 5 && shopWindow && !shopWindow.isDestroyed()) {
       await sleep(200 * (retryCount + 1));
-      return inspectProductPage(keyword, retryCount + 1, variantHint);
+      return inspectProductPage(keyword, retryCount + 1, variantHint, bounded);
     }
     const error = new Error(`商品頁標題「${product.title || '讀取不到'}」與關鍵字「${keyword}」或選定款式未能完全吻合。`);
     error.code = product.title ? 'TITLE_MISMATCH' : 'PAGE_NOT_READY';
@@ -1409,15 +1496,15 @@ async function inspectProductPage(keyword, retryCount = 0, variantHint = null) {
     // hydrate. Re-read the same document briefly instead of treating that race
     // as a permanent error or reloading the page immediately.
     await sleep(250 * (retryCount + 1));
-    return inspectProductPage(keyword, retryCount + 1, variantHint);
+    return inspectProductPage(keyword, retryCount + 1, variantHint, bounded);
   }
   // If the terms checkbox is already present while the storefront is still
   // hydrating the add button, return this partial state so the caller can check
   // consent and wait for the button without reloading away the delayed DOM.
   if (!product.buttonText && product.requiredChecks?.length) return product;
   if (!product.buttonText && retryCount < 1) {
-    await waitForProductButtonEnabled(1000);
-    return inspectProductPage(keyword, retryCount + 1);
+    await waitForProductButtonEnabled(1000, read);
+    return inspectProductPage(keyword, retryCount + 1, variantHint, bounded);
   }
   if (!product.buttonText) {
     const error = new Error(`「${product.title}」頁面尚未出現可用的加購按鈕。`);
@@ -1818,9 +1905,9 @@ async function waitForCartResponse(title, before, timeoutMs) {
   return false;
 }
 
-async function waitForProductButtonEnabled(timeoutMs = 350) {
+async function waitForProductButtonEnabled(timeoutMs = 350, read = script => shopContents().executeJavaScript(script)) {
   if (!shopWindow || shopWindow.isDestroyed()) return false;
-  return shopWindow.webContents.executeJavaScript(`new Promise((resolve) => {
+  return read(`new Promise((resolve) => {
     const isVisible = (element) => {
       const rect = element.getBoundingClientRect();
       const style = element.ownerDocument.defaultView.getComputedStyle(element);
@@ -2370,7 +2457,7 @@ async function resolveProductPage(inputUrl, keyword, origin, catalogCache) {
     return inputUrl.toString();
   }
 
-  const currentMatch = await currentProductPageMatch(keyword, origin);
+  const currentMatch = await currentProductPageMatch(keyword, origin, catalogCache.matchedProductUrls.size > 0);
   if (currentMatch) {
     emitLog(`目前商店視窗已開啟符合「${keyword}」的商品頁，直接使用該頁核對，略過重新搜尋。`, 'info');
     return currentMatch;
@@ -2410,6 +2497,7 @@ async function resolveProductPage(inputUrl, keyword, origin, catalogCache) {
   }
     if (collectionMatch) {
       emitLog(`已由集合頁直接命中「${collectionMatch.title || keyword}」，略過商店搜尋並開啟商品頁核對。`, 'success');
+      catalogCache.matchedProductUrls.add(collectionMatch.href);
       return collectionMatch.href;
     }
 
@@ -2596,12 +2684,13 @@ async function findShopifyProductJson(origin, keyword, catalogCache) {
   return product;
 }
 
-async function currentProductPageMatch(keyword, origin) {
+async function currentProductPageMatch(keyword, origin, bounded = false) {
   if (!shopContents()) return null;
   let current;
   try { current = new URL(shopContents().getURL()); } catch (_) { return null; }
   if (current.origin !== origin || !/\/products\/[^/]+/i.test(current.pathname)) return null;
-  const title = await shopContents().executeJavaScript('(document.querySelector("h1")?.innerText || document.title || "").trim()');
+  const read = script => bounded ? readProductFrame(shopContents(), script) : shopContents().executeJavaScript(script);
+  const title = await read('(document.querySelector("h1")?.innerText || document.title || "").trim()');
   return sameProductTitle(title, keyword) ? current.toString() : null;
 }
 
@@ -2740,7 +2829,7 @@ ipcMain.on('sniper:start', async (_event, cfg) => {
     const batchPlans = [];
     const expectedCartItems = [];
     const pocketSubmissions = [];
-    const catalogCache = { origin: '', url: '', cards: null };
+    const catalogCache = { origin: '', url: '', cards: null, matchedProductUrls: new Set() };
     for (const keyword of items) {
       if (stopFlag) break;
       requireShoppingPage();
@@ -2764,17 +2853,20 @@ ipcMain.on('sniper:start', async (_event, cfg) => {
         try {
           if (refreshBeforeNextAttempt) {
             if (!productUrl) catalogCache.cards = null;
-            await navigateShop(productUrl || inputUrl.toString(), { forceReload: true });
-            refreshBeforeNextAttempt = false;
+            if (!catalogCache.matchedProductUrls.has(productUrl)) await navigateShop(productUrl || inputUrl.toString(), { forceReload: true });
           }
           if (!productUrl) productUrl = await resolveProductPage(inputUrl, keyword, origin, catalogCache);
           if (stopFlag) break;
-          if (new URL(shopWindow.webContents.getURL()).toString() !== new URL(productUrl).toString()) {
+          const collectionHit = catalogCache.matchedProductUrls.has(productUrl);
+          if (collectionHit) {
+            await openMatchedProduct(productUrl, refreshBeforeNextAttempt);
+          } else if (new URL(shopWindow.webContents.getURL()).toString() !== new URL(productUrl).toString()) {
             await navigateShop(productUrl);
           }
+          refreshBeforeNextAttempt = false;
           emitLog(`已開啟商品頁，正在核對標題、款式與加購按鈕：「${keyword}」。`, 'info');
           const variantHint = catalogCache.variantHints?.[productUrl] || null;
-          product = await inspectProductPage(keyword, 0, variantHint);
+          product = await inspectProductPage(keyword, 0, variantHint, collectionHit);
           if (product.needsManualSelection) {
             slot.currentItem = product.title || keyword;
             slot.status = '等待手動選款';
@@ -2784,7 +2876,7 @@ ipcMain.on('sniper:start', async (_event, cfg) => {
               if (stopFlag) break;
               throw new Error('商店視窗已關閉，無法確認商品款式。');
             }
-            product = await inspectProductPage(keyword, 0, variantHint);
+            product = await inspectProductPage(keyword, 0, variantHint, collectionHit);
           }
           if (product.buttonDisabled && product.requiredChecks?.length) {
             const consentResult = await checkProductNoticeConsent();
@@ -2800,10 +2892,10 @@ ipcMain.on('sniper:start', async (_event, cfg) => {
                 throw new Error('商店視窗已關閉，無法確認注意事項同意狀態。');
               }
             }
-            product = await inspectProductPage(keyword, 0, variantHint);
+            product = await inspectProductPage(keyword, 0, variantHint, collectionHit);
             if (product.buttonDisabled) {
               await waitForProductButtonEnabled(750);
-              product = await inspectProductPage(keyword, 0, variantHint);
+              product = await inspectProductPage(keyword, 0, variantHint, collectionHit);
             }
             if (product.buttonDisabled) {
               const error = new Error(`「${product.title}」加購按鈕仍未啟用。`);
