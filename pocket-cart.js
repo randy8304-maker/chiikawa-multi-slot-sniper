@@ -1,15 +1,12 @@
 'use strict';
 
+const { sameProductTitle } = require('./product-match');
+
 const STORE = 'chiikawa-pocket-goods-store.com';
 const API = 'chiikawa-pocket-goods-store.myshopify.com';
 
 function isPocketHost(host) {
   return host === STORE || host.endsWith('.' + STORE);
-}
-
-function sameTitle(left, right) {
-  const normalize = text => String(text || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
-  return Boolean(left && right) && normalize(left) === normalize(right);
 }
 
 function addMutation(request) {
@@ -29,7 +26,7 @@ function mutationOutcome(operation, status, reply, plan) {
   if (reply?.errors?.length || result?.userErrors?.length) return { error: operation + ' HTTP 200，商店回報加購錯誤' };
   const item = result?.cart?.lines?.nodes?.find(line => {
     const product = line.merchandise?.product;
-    return sameTitle(product?.title, plan.title) && product.handle === new URL(plan.productUrl).pathname.split('/')[2] &&
+    return sameProductTitle(product?.title, plan.title) && product.handle === new URL(plan.productUrl).pathname.split('/')[2] &&
       Number(line.quantity) >= plan.quantity;
   });
   return item ? { signal: operation + ' HTTP 200，目標品項 ×' + item.quantity } : {};
@@ -118,7 +115,7 @@ async function dismissProductDialog(zoom, activate) {
 
 function matchingQuantity(items, plan) {
   const path = new URL(plan.productUrl).pathname.replace(/\/$/, '');
-  return items.filter(item => item.href?.replace(/\/$/, '') === path && sameTitle(item.title, plan.title))
+  return items.filter(item => item.href?.replace(/\/$/, '') === path && sameProductTitle(item.title, plan.title))
     .reduce((sum, item) => sum + Number(item.quantity || 0), 0);
 }
 

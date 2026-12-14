@@ -1,5 +1,7 @@
 'use strict';
 
+const { sameProductTitle } = require('./product-match');
+
 function terminalPage(rawUrl) {
   try {
     const { hostname, pathname } = new URL(rawUrl);
@@ -78,19 +80,46 @@ function requiredCartQuantity(plan) {
 }
 
 function cartItemMatchesExpected(item, expected) {
-  if (expected.variantId) return Boolean(item.variantId) && String(item.variantId) === String(expected.variantId);
-  const normalized = s => String(s || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
-  const title = normalized(expected.title || expected.keyword);
+  if (expected.variantId && String(item.variantId || '') !== String(expected.variantId)) return false;
   if (expected.productUrl && item.href && new URL(expected.productUrl).pathname.replace(/\/$/, '') !== item.href.replace(/\/$/, '')) return false;
-  return Boolean(title) && normalized(item.productTitle || item.title) === title;
+  return sameProductTitle(item.productTitle || item.title, expected.title || expected.keyword);
 }
 
 function newCartSignal(before, after, title) {
   if (after.count != null && after.count > (before.count ?? 0)) return true;
-  const normalized = s => String(s || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
-  const notice = normalized(after.noticeText);
-  return Boolean(notice && notice !== normalized(before.noticeText) && notice.includes(normalized(title)) &&
-    /追加しました|入れました|added|已加入/.test(notice));
+  const name = title?.trim();
+  if (!name) return false;
+  const messages = [name + 'を追加しました', name + 'をカートに追加しました', name + 'をカートに入れました',
+    name + ' added to cart', '已加入購物車：' + name];
+  return (after.notices || []).some(({ text, titles }) => {
+    if (before.notices?.some(previous => previous.text === text)) return false;
+    return messages.includes(text) || (/追加しました|入れました|added|已加入/i.test(text) &&
+      titles.some(candidate => sameProductTitle(candidate, name)));
+  });
 }
 
-module.exports = { terminalPage, prepareStoreButton, dispatchStoreClick, requiredCartQuantity, cartItemMatchesExpected, newCartSignal };
+// Electron's loadURL waits for subresources. Only a committed main document
+// from this navigation can make its DOM ready for the next storefront check.
+async function loadStoreDocument(contents, url, stopped) {
+  let timer, onReady;
+  let committed = false;
+  const onCommit = () => { committed = true; };
+  contents.on('did-navigate', onCommit);
+  const dom = new Promise((resolve, reject) => {
+    onReady = () => { if (committed) resolve(); };
+    contents.on('dom-ready', onReady);
+    const deadline = Date.now() + 30000;
+    timer = setInterval(() => {
+      if (stopped() || contents.isDestroyed() || Date.now() >= deadline) reject(new Error('商店頁載入已停止或逾時。'));
+    }, 150);
+  });
+  try {
+    await Promise.race([contents.loadURL(url), dom]);
+  } finally {
+    clearInterval(timer);
+    contents.removeListener('dom-ready', onReady);
+    contents.removeListener('did-navigate', onCommit);
+  }
+}
+
+module.exports = { loadStoreDocument, terminalPage, prepareStoreButton, dispatchStoreClick, requiredCartQuantity, cartItemMatchesExpected, newCartSignal };

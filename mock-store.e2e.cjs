@@ -736,7 +736,7 @@ async function main() {
   }, 'embedded browser bounds follow stacked splitter', 5000);
   await page.locator('#layoutToggleBtn').click();
   const longCollectionTitleResult = await runScenario(page, {
-    keywords: [extendedNurseTitle], targetQty: 1, batch: true, scenario: 'long-collection-title',
+    keywords: [extendedNurseTitle, products[1].title], targetQty: 1, batch: true, scenario: 'long-collection-title',
     expected: [[products[3].id, 1]], expectedProductLoads: 1
   });
   assert.match(longCollectionTitleResult.logs.join(' '), /已由集合頁直接命中/, 'extended collection title did not match before search');
@@ -793,8 +793,8 @@ async function main() {
     expected: [[products[0].id, 2]], mode: 'single'
   });
   const sizesResult = await runScenario(page, {
-    keywords: [products[0].title + '（M）', products[0].title + '（L）'], targetQty: 2,
-    batch: true, scenario: 'two-sizes', expected: [[products[0].id, 2], [products[1].id, 2]]
+    keywords: [products[0].title + '（M）', products[0].title + '（L）', products[0].title], targetQty: 2,
+    batch: true, scenario: 'two-sizes', expected: [[products[0].id, 2]], expectedProductLoads: 1
   });
   const checkoutRedirect = await runScenario(page, {
     keywords: [products[0].title], targetQty: 1, batch: true,

@@ -20,6 +20,8 @@ test('mutation receipt requires HTTP success, no GraphQL errors and the requeste
   const product = { handle: 'santa', title: 'ステッカー(サンタさん)' };
   const result = { cart: { lines: { nodes: [{ quantity: 1, merchandise: { product } }] } }, userErrors: [] };
   const outcome = (status, extra = {}) => mutationOutcome('cartLinesAdd', status, { data: { cartLinesAdd: result }, ...extra }, plan);
+  assert.deepEqual(outcome(200), {});
+  product.title = plan.title;
   assert.ok(outcome(200).signal);
   assert.ok(outcome(422).error);
   assert.ok(outcome(200, { errors: [{}] }).error);
@@ -41,6 +43,7 @@ test('stale DOM feedback and unchanged counts do not acknowledge a click', () =>
 
 test('cart verification checks exact product path, full title and quantity', () => {
   const item = { href: '/products/santa/', title: plan.title, quantity: 1 };
+  assert.equal(matchingQuantity([{ ...item, title: 'ステッカー(サンタさん)' }], plan), 0);
   assert.equal(matchingQuantity([item, { ...item, quantity: 2 }], plan), 3);
   assert.equal(matchingQuantity([{ ...item, href: '/products/other/' }, { ...item, title: 'ステッカー（サンタさんのおてつだい）' }], plan), 0);
 });

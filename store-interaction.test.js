@@ -3,8 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { terminalPage, prepareStoreButton, dispatchStoreClick, requiredCartQuantity, cartItemMatchesExpected, newCartSignal } = require('./store-interaction');
-const { sameProductTitle, matchesSelectedVariant } = require('./product-match');
+const { loadStoreDocument, terminalPage, prepareStoreButton, dispatchStoreClick, requiredCartQuantity, cartItemMatchesExpected, newCartSignal } = require('./store-interaction');
+const { sameProductTitle } = require('./product-match');
 
 // Exercise real Chromium layout, scrolling, native input and hover hit testing
 // without clicking a merchant's add button once per test case.
@@ -67,6 +67,25 @@ if (process.versions.electron) {
   });
 } else {
   const test = require('node:test');
+  test('navigation waits for the new document, releases on DOM readiness and cleans listeners on stop and failure', async () => {
+    const { EventEmitter } = require('node:events');
+    const contents = new EventEmitter();
+    contents.isDestroyed = () => false;
+    contents.loadURL = () => new Promise(() => {});
+    let ready = false;
+    const loading = loadStoreDocument(contents, 'https://example.test/cart', () => false).then(() => { ready = true; });
+    contents.emit('dom-ready');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ready, false);
+    contents.emit('did-navigate');
+    contents.emit('dom-ready');
+    await loading;
+    await assert.rejects(loadStoreDocument(contents, 'https://example.test/cart', () => true), /停止/);
+    contents.loadURL = async () => { throw new Error('navigation failed'); };
+    await assert.rejects(loadStoreDocument(contents, 'https://example.test/cart', () => false), /navigation failed/);
+    assert.equal(contents.listenerCount('dom-ready'), 0);
+    assert.equal(contents.listenerCount('did-navigate'), 0);
+  });
   for (const dpi of ['1', '1.5']) test('Native click and overlay guard at 80/100/110/125/150% with display scale ' + dpi, () => {
     const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'chiikawa-native-input-'));
     try {
@@ -88,23 +107,27 @@ if (process.versions.electron) {
     assert.equal(terminalPage('https://shop.app/checkout/123'), 'checkout');
   });
   test('exact title, selected variant and new versus existing quantities', () => {
-    assert.ok(sameProductTitle('ぬいぐるみ（ちいかわ）','ぬいぐるみ (ちいかわ)'));
-    assert.equal(sameProductTitle('ぬいぐるみ（ちいかわ）限定セット','ぬいぐるみ（ちいかわ）'), false);
-    const hint = { id: '12', title: 'M' };
-    assert.ok(matchesSelectedVariant('シャツ','シャツ（M）',hint,'https://nagano-market.jp/products/x?variant=12',12));
-    assert.equal(matchesSelectedVariant('シャツ','シャツ（L）',hint,'https://nagano-market.jp/products/x?variant=12',12), false);
-    assert.equal(matchesSelectedVariant('シャツ','シャツ（M）',hint,'https://nagano-market.jp/products/x?variant=12',13), false);
+    assert.equal(sameProductTitle('シャツ', 'シャツ（M）'), false);
     const plan = { title: 'シャツ', quantity: 2, variantId: '12' };
     assert.equal(cartItemMatchesExpected({ productTitle: 'シャツ', variantId: '13' },plan), false);
-    assert.ok(cartItemMatchesExpected({ variantId: 12 },plan));
+    assert.ok(cartItemMatchesExpected({ variantId: 12, productTitle: 'シャツ' },plan));
+    assert.equal(cartItemMatchesExpected({ variantId: 12, productTitle: 'シャ ツ' },plan), false);
+    assert.equal(cartItemMatchesExpected({ variantId: 12 },plan), false);
+    assert.equal(cartItemMatchesExpected({ title: 'シャツ(M)' }, { title: 'シャツ（M）' }), false);
     assert.equal(requiredCartQuantity(plan), 2);
     assert.equal(requiredCartQuantity({ ...plan, baselineQuantity: 1 }), 1);
   });
   test('generic add feedback needs a changed notice for the target or an increased quantity', () => {
-    const before = { count: 1, noticeText: 'ステッカーを追加しました' };
+    const notice = (text, titles = []) => ({count: 1, notices: [{text, titles}]});
+    const before = notice('ステッカーを追加しました');
     assert.equal(newCartSignal(before, before,'ステッカー'), false);
-    assert.equal(newCartSignal(before, { count: 1, noticeText: 'シャツを追加しました' },'ステッカー'), false);
+    assert.equal(newCartSignal(before, notice('シャツを追加しました'),'ステッカー'), false);
     assert.ok(newCartSignal({ count: 1 },before,'ステッカー'));
+    assert.equal(newCartSignal({ count: 1 },before,'カー'), false);
+    assert.equal(newCartSignal({ count: 1 },notice('シャツ(M)を追加しました'),'シャツ（M）'), false);
+    assert.ok(newCartSignal({}, notice('カートに追加しました', ['シャツ（M）']), 'シャツ（M）'));
+    const other = notice('シャツ(M)を追加しました');
+    assert.equal(newCartSignal(before, {notices: [...before.notices, ...other.notices]}, 'ステッカー'), false);
     assert.ok(newCartSignal(before,{ count: 2 },'ステッカー'));
   });
 }

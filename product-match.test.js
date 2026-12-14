@@ -2,27 +2,51 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizeSearchText, rankProductCandidates, splitTargetKeyword, targetTextMatches } = require('./product-match');
+const { rankProductCandidates, selectMatchingProduct, productInspectionSkip, sameProductTitle } = require('./product-match');
 
-const keyword = '【予約・数量限定】ちいかわ ちいかわクリニック おだいじにね・マスコット（ナースなちいかわ）【2026年12月中旬以降、入荷次第の順次発送（発送延期の場合もキャンセル不可）】【通常商品と同時購入・配送希望日指定不可】【キャンペーン対象】';
-const cardTitle = '【予約・数量限定】ちいかわ ちいかわクリニック おだいじにね・マスコット（ナースなちいかわ）【2026年12月中旬以降、入荷次第の順次発送（発送延期の場合もキャンセル不可）】【通常商品と同時購入・配送希望日指定不可】【キャンペーン対象】';
+const prefix = '【予約・数量限定】ちいかわ ちいかわクリニック ';
+const suffix = '【2027年3月下旬以降、入荷次第の順次発送（発送延期の場合もキャンセル不可）】【通常商品と同時購入・配送希望日指定不可】【キャンペーン対象】';
+const clinicTitles = [
+  ...['ちいかわ', 'ハチワレ', 'うさぎ', 'モモンガ', 'くりまんじゅう', 'ラッコ', 'ポシェットの鎧さん'].map(role => '歯なみんなのマスコット（' + role + '）'),
+  ...['ちいかわ/ラッコ/カブトムシ', 'ハチワレ/モモンガ/古本屋', 'うさぎ/くりまんじゅう/シーサー'].map(group => 'ないぞういろいろチャームマーカー（' + group + '）'),
+  'ポケッタブルエコバッグ（ないぞういろいろ）',
+  'レントゲンなレンチキュラーキーホルダー（ちいかわ）',
+  'レントゲンなレンチキュラーキーホルダー（うさぎ）'
+].map(name => prefix + name + suffix);
 
-test('collection matcher extracts a style before trailing multi-part metadata', () => {
-  const parts = splitTargetKeyword(keyword);
-  assert.equal(parts.variant, 'ナースなちいかわ');
-  assert.match(parts.main, /ちいかわクリニック/);
-  assert.doesNotMatch(parts.main, /予約|2026年|キャンペーン/);
-  assert.equal(targetTextMatches(cardTitle, keyword), true);
+test('all 13 clinic preorders resolve uniquely despite shared prefixes, notes and neighbouring card text', () => {
+  const origin = 'https://chiikawamarket.jp';
+  const cards = clinicTitles.flatMap((title, i) => [
+    {href: '/products/pre-' + i, title, cardText: clinicTitles.join(' ')},
+    {href: '/collections/clinic/products/pre-' + i + '?ref=search', title},
+    {href: '/products/regular-' + i, title: title.replace(/【[^】]*】/g, '')},
+    {href: '/products/later-' + i, title: title.replace('3月下旬', '4月上旬')}
+  ]);
+  for (const [i, title] of clinicTitles.entries()) {
+    assert.equal(selectMatchingProduct(cards, title, origin).href, '/products/pre-' + i);
+    assert.equal(selectMatchingProduct(cards, title.replace('キャンペーン対象', '対象外'), origin), null);
+  }
+  assert.equal(selectMatchingProduct(cards, clinicTitles[7].replace('ちいかわ/ラッコ','ラッコ/ちいかわ'), origin), null);
+  assert.equal(selectMatchingProduct(cards, clinicTitles[0].slice(0, 100), origin), null);
 });
 
-test('collection matcher normalizes whitespace, full-width punctuation, link text and image alt fragments', () => {
-  const fragments = '【予約・数量限定】ちいかわ\nちいかわクリニック おだいじにね・マスコット（ナースなちいかわ）【通常商品と同時購入不可】';
-  assert.equal(targetTextMatches(fragments, keyword), true);
-  assert.equal(normalizeSearchText(' 商品（ナース）　\n商品 '), '商品(ナース)商品');
+test('only leading and trailing whitespace may differ in any title source', () => {
+  const title = clinicTitles[0];
+  assert.ok(sameProductTitle('\r\n' + title + '  ', title));
+  assert.equal(sameProductTitle('', '  '), false);
+  for (const other of [title.replace('（ちいかわ）', '(ちいかわ)'), title.replace(' ', '　'),
+    title.replace(' ', '  '), title.replace(' ', '\n'), title.replace(' ', ''), title + '【再販】',
+    title.replace('キャンペーン', 'キャンペーン'), title.replace(/【[^】]*】/g, '')]) {
+    assert.equal(sameProductTitle(other, title), false, other);
+    assert.equal(rankProductCandidates([{title: other, searchText: title, cardText: title}], title).candidate, null);
+  }
+  for (const other of ['AB（M）', 'Ab(M)', 'Ab', 'Ab （M）']) assert.equal(sameProductTitle('Ab（M）', other), false);
 });
 
-test('style in keyword must match the candidate style as well as core product name', () => {
-  assert.equal(targetTextMatches('ちいかわ ちいかわクリニック おだいじにね・マスコット（うさぎ）', keyword), false);
+test('duplicates at genuinely different URLs are target-scoped; following target still resolves', () => {
+  const cards = [clinicTitles[0], clinicTitles[0], clinicTitles[1]].map((title, i) => ({title,href:'/products/' + i}));
+  assert.throws(() => selectMatchingProduct(cards, clinicTitles[0], 'https://chiikawamarket.jp'), {code:'AMBIGUOUS_PRODUCT'});
+  assert.equal(selectMatchingProduct(cards, clinicTitles[1], 'https://chiikawamarket.jp').href, '/products/2');
 });
 
 test('when a search page lists separate character products, select the exact requested style', () => {
@@ -33,7 +57,8 @@ test('when a search page lists separate character products, select the exact req
     searchText: `${base} ${style}`,
     imageText: `${base} ${style} 正面`
   }));
-  const result = rankProductCandidates(candidates, `${base}(ちいかわ)`);
+  assert.equal(rankProductCandidates(candidates, `${base}(ちいかわ)`).candidate, null);
+  const result = rankProductCandidates(candidates, `${base}（ちいかわ）`);
   assert.equal(result.ambiguous, false);
   assert.equal(result.candidate.href, candidates[0].href);
 });
@@ -55,4 +80,14 @@ test('different URLs remain ambiguous when their exact target titles are equally
   ], title);
   assert.equal(result.candidate, null);
   assert.equal(result.ambiguous, true);
+});
+
+test('batch inspection skips only the affected target and honours scheduled and global stops', () => {
+  const policy = (code, failedPageReads = 0, scheduled = false) =>
+    productInspectionSkip({code}, {scheduled, failedPageReads, batchSize: 13});
+  for (const code of ['AMBIGUOUS_PRODUCT','TITLE_MISMATCH','TARGET_NOT_FOUND']) assert.ok(policy(code));
+  assert.equal(policy('PAGE_SCRIPT_ERROR', 2), '');
+  assert.ok(policy('PAGE_SCRIPT_ERROR', 3));
+  assert.ok(policy('RELEASE_NOT_STARTED'));
+  for (const code of ['RELEASE_NOT_STARTED','TERMINAL_PAGE','MANUAL_STOP','CART_READ_TIMEOUT']) assert.equal(policy(code, 3, true), '');
 });
