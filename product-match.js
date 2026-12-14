@@ -80,6 +80,7 @@ function productInspectionSkip(error, { scheduled, failedPageReads, batchSize })
     case 'TITLE_MISMATCH':
     case 'AMBIGUOUS_PRODUCT': return '核對不符跳過';
     case 'RELEASE_NOT_STARTED': return scheduled ? '' : '尚未開賣跳過';
+    case 'NOTICE_UNCONFIRMED': return batchSize > 1 ? '注意事項未確認跳過' : '';
     case 'LIMIT_REACHED': return batchSize > 1 ? '限購跳過' : '';
     case 'BUTTON_NOT_READY':
     case 'TITLE_NOT_READY':

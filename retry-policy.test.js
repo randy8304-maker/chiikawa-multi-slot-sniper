@@ -90,3 +90,14 @@ test('lag simulation stops promptly when the user requests stop during backoff',
 test('cart verification polls slowly enough to avoid a tight request loop', () => {
   assert.deepEqual([1, 2, 3, 4, 5, 6, 7, 8].map(verificationPollDelayMs), [175, 250, 250, 250, 500, 1000, 1500, 1500]);
 });
+
+test('a dated Mogu Mogu release notice expires at the published minute in Japan', () => {
+  const releaseNotice = '＜2026年12月21日 午前10：00 発売＞';
+  const start = Date.parse('2026-12-21T01:00:00Z');
+  assert.equal(classifyProductAvailability({ releaseNotice }, start - 1), 'not-yet-released');
+  assert.equal(classifyProductAvailability({ releaseNotice }, start), 'available-or-unknown');
+  assert.equal(classifyProductAvailability({ pageText: releaseNotice }, start - 1), 'available-or-unknown');
+  assert.equal(classifyProductAvailability({ releaseNotice: '＜2026年12月21日 発送予定＞' }, start - 1), 'available-or-unknown');
+  assert.equal(classifyProductAvailability({ releaseNotice: '＜2027年2月30日 10:00 発売＞' }, start), 'available-or-unknown');
+  assert.equal(classifyProductAvailability({ releaseNotice: '＜2026年12月21日 午後12：00 発売＞' }, Date.parse('2026-12-21T03:00:00Z')), 'available-or-unknown');
+});

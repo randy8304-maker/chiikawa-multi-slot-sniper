@@ -8,6 +8,8 @@ const DISCORD_WEBHOOK_URL = Array.from(atob(encodedWebhook), (byte, index) =>
 
 function redactText(value) {
   return String(value ?? '')
+    .replace(/(https?:\/\/[^\s/?#]+\/(?:[^\s/?#]+\/)?(?:checkouts?|cart\/c)\/)[^\s]+/gi, '$1[REDACTED]')
+    .replace(/gid:\/\/shopify\/Cart\/[^\s]+/gi, '[CART REDACTED]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
     .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[API KEY REDACTED]')
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[EMAIL REDACTED]')
@@ -27,6 +29,7 @@ function buildReportMessage(report, now = new Date()) {
     '駭客龍購物幫手｜流程診斷',
     `時間：${now.toISOString()}`,
     `流程類型：${report.flowType === 'error' ? '最近一次錯誤流程' : '最近一次正常流程紀錄'}`,
+    ...(report.slotId ? [`槽位：${report.slotId}　執行序號：${Number(report.runId) || 0}`] : []),
     `流程開始：${redactText(report.startedAt || '未知')}`,
     `流程結束：${redactText(report.finishedAt || '仍在執行／尚未結束')}`,
     `網址：${redactText(report.url || '無法讀取')}`,
@@ -53,6 +56,7 @@ function createRunHistory({ now = () => new Date() } = {}) {
     if (phase !== 'idle') {
       if (!current) {
         current = {
+          slotId: status.slotId, runId: status.runId,
           startedAt: now().toISOString(),
           inputUrl: String(context.url || ''),
           target: String(context.target || ''),
@@ -72,8 +76,8 @@ function createRunHistory({ now = () => new Date() } = {}) {
       current = null;
     }
   }
-  function onLog({ ts, msg, level } = {}) {
-    if (!current || !msg) return;
+  function onLog({ ts, msg, level, slotId, runId } = {}) {
+    if (!current || !msg || (runId != null && runId !== current.runId) || (slotId && current.slotId !== slotId)) return;
     const line = `[${redactText(ts || '')}] ${redactText(msg)}`;
     current.logs.push(line);
     if (current.logs.length > 200) current.logs.splice(0, current.logs.length - 200);
@@ -160,6 +164,7 @@ function initErrorReportUI({ document = globalThis.document, api = globalThis.sn
       }
       const browser = await api.getBrowserInfo();
       const report = {
+        slotId: selected.slotId, runId: selected.runId,
         flowType: selected.flowType,
         error: selected.error,
         url: browser?.url || selected.inputUrl || '',

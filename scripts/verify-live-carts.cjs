@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { terminalPage, prepareStoreButton } = require('../store-interaction');
-const { dismissProductDialog } = require('../pocket-cart');
+const { addMutation, dismissProductDialog } = require('../pocket-cart');
 const root = path.resolve(__dirname, '..');
 const stores = [
   ['market', 'https://chiikawamarket.jp/products/4550432130357', 1, 1.1],
@@ -71,28 +71,17 @@ async function verify([name, url, quantity, zoom]) {
     }
     if (process.argv.includes('--geometry-only')) return {name, hitTestZooms, writes: []};
     await page.evaluate(z => window.sniperAPI.browserZoom(z), zoom);
-    await app.evaluate(({ webContents }, host) => {
-      const wc = webContents.getAllWebContents().find(w => new URL(w.getURL() || 'about:blank').host === host);
-      const audit = { adds: [], checkouts: 0 };
-      global.liveCartAudit = audit;
-      wc.on('did-start-navigation', (_e,url,_inPlace,main) => {
-        if (main && /\/checkouts?(\/|$)/i.test(new URL(url).pathname)) audit.checkouts++;
-      });
-      const web = wc.session.webRequest;
-      web.onBeforeRequest({ urls: ['https://' + host + '/*','https://chiikawa-pocket-goods-store.myshopify.com/api/*/graphql.json'] }, (d, next) => {
-        try {
-          if (d.method === 'POST') {
-            const pathname = new URL(d.url).pathname;
-            if (/\/cart\/add(?:\.js)?\/?$/.test(pathname)) audit.adds.push('cart/add');
-            if (pathname.endsWith('/graphql.json')) {
-              const data = JSON.parse(d.uploadData?.[0]?.bytes?.toString() || '{}');
-              const operation = /\bmutation\s+(cartCreate|cartLinesAdd)\b/.exec(data.query)?.[1];
-              if (operation && (data.variables?.input?.lines ?? data.variables?.lines)?.length) audit.adds.push(operation);
-            }
-          }
-        } catch { audit.unreadablePost = true; } finally { next({}); }
-      });
-    }, host);
+    // Observe traffic without replacing Electron's store-specific session.webRequest handlers.
+    const adds = [];
+    app.context().on('request', request => {
+      if (request.method() !== 'POST') return;
+      const u = new URL(request.url());
+      if (u.host === host && /^\/cart\/add(?:\.js)?\/?$/.test(u.pathname)) adds.push('cart/add');
+      if (u.hostname === 'chiikawa-pocket-goods-store.myshopify.com') {
+        const operation = addMutation({url: u.href, method: 'POST', postData: request.postData()});
+        if (operation) adds.push(operation);
+      }
+    });
     await page.fill('#items', product.title);
     await page.fill('#siteUrl', name === 'pocket' ? 'https://chiikawa-pocket-goods-store.com/pre-registration/' : url);
     if (name === 'pocket') await page.evaluate(() => window.sniperAPI.browserGo('https://chiikawa-pocket-goods-store.com/pre-registration/'));
@@ -117,13 +106,13 @@ async function verify([name, url, quantity, zoom]) {
     await page.click('#startBtn');
     await page.waitForFunction(() => /已停在.*購物車|加購停止|限流停止|偵測到驗證碼|已抵達結帳頁|已手動停止|流程已停止在登入頁/.test(document.querySelector('#logs').innerText), null, {timeout: 35000}).catch(() => {});
     const logs = await page.locator('#logs').innerText();
-    const audit = await app.evaluate(() => global.liveCartAudit);
     const steps = logs.split('\n').filter(line => /購物車已核對|已送出|加購 API 回應|已點選|已抵達|加購停止|限流停止|驗證碼|購物車核對未通過|流程已停止在登入頁/.test(line))
       .map(line => line.replace(/https?:\/\/[^\s；]+/g, '[URL]'));
-    const destination = await app.evaluate(async ({webContents}) => {
+    const readDestination = () => app.evaluate(async ({webContents}) => {
       const pages = webContents.getAllWebContents().filter(w => /^https?:/.test(w.getURL()) && !w.isDestroyed());
       return Promise.all(pages.map(async w => {
         const u = new URL(w.getURL());
+        if (w.isLoadingMainFrame()) return {origin:u.origin, path:'', kind:'loading'};
         const kind = await w.executeJavaScript(`(() => {
           const text = document.body?.innerText || '';
           if (/Captchaを解決|verify you are human/i.test(text)) return 'challenge';
@@ -133,7 +122,15 @@ async function verify([name, url, quantity, zoom]) {
         return {origin:u.origin, path:u.pathname.replace(/(\/checkouts?)(\/.*)?$/i,'$1'), kind};
       }));
     });
-    const proof = {name, title:product.title, quantity, writes:audit.adds, destination, steps};
+    // The automation stops on navigation intent. A committed checkout can follow seconds later.
+    let destination = await readDestination();
+    const deadline = Date.now() + 20000;
+    while (logs.includes('已抵達結帳頁') && Date.now() < deadline &&
+      !destination.some(p => p.kind === 'challenge' || p.kind === 'login' || (p.kind === 'rendered' && terminalPage(p.origin + p.path) === 'checkout'))) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      destination = await readDestination();
+    }
+    const proof = {name, title:product.title, quantity, writes:adds, destination, steps};
     if (verifySound) {
       const cue = logs.includes('已抵達結帳頁') ? 'checkout_' : 'error_';
       await page.waitForFunction(cue => window.soundEvidence.some(e => e.file.startsWith(cue) && e.event === 'ended'), cue, {timeout:20000}).catch(() => {});
@@ -146,12 +143,12 @@ async function verify([name, url, quantity, zoom]) {
     assert.match(logs, /購物車已核對/);
     if (verifySound && process.argv.includes('--expect-login')) {
       assert.match(logs, /流程已停止在登入頁/);
-      assert.equal(audit.adds.length, 1);
+      assert.equal(adds.length, 1);
       assert.ok(destination.some(p => p.kind === 'login'));
       return {name, result:'verified login stop and audio'};
     }
     assert.ok(logs.includes('已抵達結帳頁') && !/加購停止|限流停止/.test(logs), 'Flow did not confirm checkout');
-    assert.equal(audit.adds.length, 1);
+    assert.equal(adds.length, 1);
     assert.ok(destination.some(p => terminalPage(p.origin + p.path) === 'checkout' && p.kind === 'rendered'), 'No rendered checkout document');
     return {name, result:'verified checkout'};
   } finally {

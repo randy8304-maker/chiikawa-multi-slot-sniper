@@ -1,0 +1,86 @@
+#orderBar, #ordersFooter, #orderTabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#orderBar, #ordersFooter {
+  padding: 5px 14px;
+  background: #101723;
+  border-block: 1px solid #263348;
+  flex-shrink: 0;
+}
+#orderBar button, #orderNotice button {
+  padding: 4px 8px;
+  font-size: 12px;
+}
+#orderTabs button, #orderBar [data-order=add], #orderNotice button {
+  border: 1px solid #344458;
+  background: #192333;
+  color: #dae5ee;
+}
+#orderBar .start { flex: none; border: 1px solid transparent; }
+#orderBar .order-copy {
+  background: transparent;
+  border: 1px solid #475569;
+  color: #cbd5e1;
+}
+#orderBar .order-copy:hover:not(:disabled) {
+  background: #1f2937;
+  border-color: #64748b;
+}
+#orderBar > button:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+.orderTab { display: inline-flex; align-items: stretch; white-space: nowrap; }
+.orderTab:has([data-order=close]) [role=tab] { border-radius: 6px 0 0 6px; }
+#orderTabs [data-order=close] { border-radius: 0 6px 6px 0; border-left: 0; padding-inline: 7px; }
+#orderBar button[aria-selected=true] { border-bottom: 3px solid #26d3e3; }
+#orderBar button:disabled { opacity: .55; }
+#orderNotice, #ordersFooter, #orderStore { font-size: 12px; }
+#orderStore { max-width: 100%; background: #162031; color: #dae5ee; margin-bottom: 4px; }
+#ordersFooter { justify-content: space-between; color: #b4c4d4; }
+#orderNotice:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--amber); }
+#orderTabs [data-phase=running] { color: #55e2ee; }
+#orderTabs [data-phase=cart] { color: #6ee7b7; }
+#orderTabs :is([data-phase=captcha],[data-phase=manual],[data-phase=login],[data-phase=blocked],[data-phase=pending]) { color: #ffd17a; }
+#orderTabs [data-phase=checkout] { color: #ccb5ff; }
+#orderTabs :is([data-phase=stopped],[data-phase=error]) { color: #ffa4a4; }
+#orderPrompt {
+  width: min(440px, calc(100vw - 32px));
+  padding: clamp(16px, 4vw, 24px);
+  border: 1px solid #38485c;
+  border-radius: 16px;
+  color: var(--text);
+  background: var(--panel);
+}
+#orderPrompt form { display: grid; gap: 20px; }
+#orderPrompt h2 { margin: 0; font-size: 18px; line-height: 1.4; }
+#orderPrompt ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid #334155;
+  border-radius: 10px;
+  background: var(--card);
+}
+#orderPrompt li {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  gap: 16px;
+  padding: 12px 14px;
+  color: #cbd5e1;
+  font-size: 13px;
+  line-height: 1.6;
+}
+#orderPrompt li + li { border-top: 1px solid #29364a; }
+#orderPrompt li strong { color: #e2e8f0; }
+#orderPrompt .prompt-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; }
+#orderPrompt button { min-width: 76px; }
+#orderPrompt button[value=cancel] { background: #1f2937; color: #e2e8f0; border: 1px solid #475569; }
+#orderPrompt button[value=confirm] { background: var(--cyan); color: var(--bg); }
+#orderPrompt button:hover { filter: brightness(1.12); }
+#orderPrompt button:focus-visible { outline: 2px solid #a5f3fc; outline-offset: 2px; }
+#orderPrompt::backdrop { background: #020617aa; }

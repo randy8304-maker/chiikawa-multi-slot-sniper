@@ -2,6 +2,12 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('sniperAPI', {
   version: process.argv.find(arg => arg.startsWith('--helper-version='))?.slice('--helper-version='.length),
+  slotId: process.argv.find(arg => arg.startsWith('--order-slot='))?.slice('--order-slot='.length) || 'A',
+  syncSlotSound: (value, initializing) => ipcRenderer.invoke('slots:sound', value, initializing),
+  onSlotSound: cb => ipcRenderer.on('slots:sound', (_event, data) => cb(data)),
+  slotState: () => ipcRenderer.invoke('slots:state'),
+  slotCommand: (action, arg) => ipcRenderer.invoke('slots:command', action, arg),
+  onSlotState: cb => ipcRenderer.on('slots:update', (_event, data) => cb(data)),
   openShop: (url) => ipcRenderer.send('sniper:open-shop', url),
   toggleBrowser: () => ipcRenderer.send('sniper:browser-toggle'),
   getBrowserState: () => ipcRenderer.invoke('sniper:browser-state'),

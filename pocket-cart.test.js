@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { addMutation, mutationOutcome, newFeedback, matchingQuantity } = require('./pocket-cart');
+const { addMutation, mutationOutcome, newFeedback, matchingQuantity, prepareAddTarget } = require('./pocket-cart');
 
 const plan = { title: 'ステッカー（サンタさん）', productUrl: 'https://chiikawa-pocket-goods-store.com/products/santa/', quantity: 1 };
 const graphql = 'https://chiikawa-pocket-goods-store.myshopify.com/api/2026-10/graphql.json';
@@ -46,4 +46,22 @@ test('cart verification checks exact product path, full title and quantity', () 
   assert.equal(matchingQuantity([{ ...item, title: 'ステッカー(サンタさん)' }], plan), 0);
   assert.equal(matchingQuantity([item, { ...item, quantity: 2 }], plan), 3);
   assert.equal(matchingQuantity([{ ...item, href: '/products/other/' }, { ...item, title: 'ステッカー（サンタさんのおてつだい）' }], plan), 0);
+});
+
+test('Pocket re-reads a replaced add control and refuses a stale title or quantity before dispatch', async () => {
+  const first = {}, second = {};
+  let button = first, valid = true, qty = 1, samples = 0;
+  const read = () => prepareAddTarget(() => button, () => valid, () => qty === 1, async (el, guard) => {
+    samples++;
+    if (el === first) button = second;
+    return { ok: true, guard };
+  }, 300);
+  const result = await read();
+  assert.equal(samples, 2);
+  assert.equal(result.guard(), true);
+  qty = 2;
+  assert.equal(result.guard(), false);
+  assert.equal((await read()).ok, false);
+  valid = false;
+  assert.equal((await read()).ok, false);
 });

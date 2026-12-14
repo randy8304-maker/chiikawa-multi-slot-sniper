@@ -27,6 +27,8 @@ test('diagnostic formatting redacts credentials and caps Discord message size', 
   assert.match(message, /\[API KEY REDACTED\]/);
   assert.match(message, /最近一次正常流程紀錄/);
   assert.ok(message.length <= 1950);
+  assert.doesNotMatch(redactText('https://shop.app/checkout/private-ref/value?key=secret'), /private-ref|secret/);
+  assert.doesNotMatch(redactText('gid://shopify/Cart/private-cart?key=secret'), /private-cart|secret/);
   assert.match(redactText('password=hunter2'), /password=\[REDACTED\]/);
 });
 

@@ -14,12 +14,25 @@ const TRANSIENT_NETWORK_ERROR = /ERR_(?:TIMED_OUT|CONNECTION_RESET|CONNECTION_CL
 const SOLD_OUT_TEXT = /sold out|売り切れ|売切|品切れ|在庫切れ|在庫なし|售完|缺貨|完売/i;
 const NOT_YET_RELEASED_TEXT = /販売開始前|販売開始まで(?:お待ち|待ち)|発売前|発売開始前|販売前|発売予定|尚未開賣|尚未開售|即將開賣|即將開售|未開放(?:購買|加購)|開賣前|coming soon|not yet available|available soon/i;
 
-function classifyProductAvailability({ isSoldOut = false, buttonText = '', stockText = '', pageText = '' } = {}) {
+// The Mogu Mogu theme publishes this notice above the selected product's controls in JST.
+function futureReleaseNotice(notice, now) {
+  const match = String(notice).normalize('NFKC').match(/<\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\s*(午前|午後)?\s*(\d{1,2}):(\d{2})\s*発売\s*>/u);
+  if (!match) return false;
+  const [, year, month, day, period, hour, minute] = match;
+  const h = Number(hour);
+  if (h > (period ? 12 : 23) || +minute > 59) return false;
+  const localHour = period ? h % 12 + (period === '午後' ? 12 : 0) : h;
+  const local = new Date(Date.UTC(+year, +month - 1, +day, localHour, +minute));
+  if (local.getUTCMonth() !== +month - 1 || local.getUTCDate() !== +day) return false;
+  return now < local.getTime() - 9 * 60 * 60 * 1000;
+}
+
+function classifyProductAvailability({ isSoldOut = false, buttonText = '', stockText = '', pageText = '', releaseNotice = '' } = {}, now = Date.now()) {
   // Sold-out evidence must be scoped to this product's own button/form. The
   // wider page often contains sold-out sibling variants and must not skip an
   // available selected variant.
   if (isSoldOut || SOLD_OUT_TEXT.test(`${buttonText} ${stockText}`)) return 'sold-out';
-  if (NOT_YET_RELEASED_TEXT.test(`${buttonText} ${pageText}`)) return 'not-yet-released';
+  if (NOT_YET_RELEASED_TEXT.test(`${buttonText} ${pageText}`) || (releaseNotice && futureReleaseNotice(releaseNotice, now))) return 'not-yet-released';
   return 'available-or-unknown';
 }
 

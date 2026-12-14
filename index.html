@@ -124,10 +124,11 @@
     .main > .panel:first-child { overflow: hidden; }
     .control-panel { min-width:0; }
     .control-scroll { flex:0 1 var(--input-height); min-height:100px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding-right:3px; }
-    .activity-panel { min-height:120px; flex:1; display:flex; min-width:0; flex-direction:column; gap:7px; border-top:1px solid #263348; padding-top:8px; }
+    .activity-panel { min-height:120px; flex:1; display:flex; min-width:0; flex-direction:column; gap:5px; border-top:1px solid #263348; padding-top:8px; }
     .activity-panel .logs { min-height:0; }
     .action-bar { flex:0 0 auto; }
     .activity-panel .slots-grid { max-height:28%; min-height:50px; }
+    .activity-panel .slots-grid:empty { display:none; }
     #shopPane { min-width:0; min-height:0; overflow:hidden; border:1px solid #283347; border-radius:12px; background:#f8fafc; position:relative; display:flex; flex-direction:column; container-type:inline-size; }
     #shopToolbar { flex:0 0 42px; height:42px; min-width:0; display:flex; align-items:center; gap:5px; padding:4px 8px; box-sizing:border-box; background:#f1f3f4; color:#202124; border-bottom:1px solid #dadce0; font:13px "Segoe UI",sans-serif; z-index:2; }
     #shopToolbar button { flex:0 0 auto; min-width:32px; height:32px; padding:0 9px; border:1px solid transparent; border-radius:8px; background:transparent; color:#5f6368; cursor:pointer; font:500 14px "Segoe UI",sans-serif; }
@@ -288,6 +289,7 @@
     .log-error { color: var(--red); }
     .ts { color: #6b7280; margin-right: 6px; }
   </style>
+  <link rel="stylesheet" href="./slot-panel.css">
 </head>
 <body>
   <header>
@@ -335,6 +337,7 @@
             <button id="saveCardBtn" type="button" class="start">加密保存卡片資料</button>
             <button id="clearCardBtn" type="button" class="stop">刪除</button>
           </div>
+          <button data-order="fillCard" type="button" class="feature-toggle" hidden>手動填入已存卡片</button>
           <div class="feature-note">僅本機加密保存卡號、效期與名義人；安全碼不保存。結帳頁不會自動付款，可隨時刪除資料。</div>
         </div>
       </div>
@@ -378,7 +381,7 @@
     <div class="error-export-content">
       <h2 id="errorExportTitle">匯出錯誤資料</h2>
       <p>確定要匯出最近流程資料嗎？優先選最近一次錯誤流程；若沒有錯誤流程則選最近一次正常流程。尚無流程紀錄時不會傳送。</p>
-      <p>確認後會將執行紀錄與目前程式畫面截圖傳送至 Discord。截圖會遮住程式中的卡片／API Key 欄位及商店頁表單欄位；第三方 iframe 或以一般文字顯示的個人資料仍可能可見，請先檢查畫面。</p>
+      <p>確認後會將執行紀錄與目前程式畫面截圖傳送至 Discord。匯出的圖片會隱去網址列、卡片與 API Key 欄位。登入與結帳頁的商店畫面會從圖片中省略；其他頁面會遮住表單欄位與內嵌框架。一般文字仍可能含個資，請先檢查畫面。</p>
       <div class="error-export-actions"><button id="cancelErrorExportBtn" type="button">取消</button><button id="confirmErrorExportBtn" class="stop" type="button">確認</button></div>
     </div>
   </dialog>
@@ -487,6 +490,20 @@
     soundEnabledToggle.addEventListener('click', () => { soundPack?.setEnabled(!soundPack.isEnabled()); updateSoundToggle(); });
     soundVolume.addEventListener('input', () => { soundVolumeValue.textContent = `${soundPack?.setVolume(soundVolume.value) ?? soundVolume.value}%`; });
     document.getElementById('soundPreviewBtn').addEventListener('click', () => { if (!soundPack?.isEnabled()) soundNotice('請先開啟語音提示，再試聽。'); else soundPack.play('start'); });
+    function applySlotSound(value) {
+      if (!value || !soundPack) return;
+      if (soundPack.isEnabled() !== value.enabled) soundPack.setEnabled(value.enabled);
+      if (soundPack.getVolume() !== value.volume) soundPack.setVolume(value.volume);
+      soundVolume.value = value.volume;
+      soundVolumeValue.textContent = value.volume + '%';
+      updateSoundToggle();
+    }
+    const shareSound = initial => window.sniperAPI?.syncSlotSound(
+      { enabled: !!soundPack?.isEnabled(), volume: Number(soundVolume.value) }, initial);
+    window.sniperAPI?.onSlotSound(applySlotSound);
+    shareSound(true)?.then(applySlotSound);
+    soundEnabledToggle.addEventListener('click', () => shareSound(false));
+    soundVolume.addEventListener('input', () => shareSound(false));
     let soundRunToken = 0;
     let soundCountdownTimers = [];
     function clearSoundCountdown() { soundRunToken++; soundCountdownTimers.forEach(clearTimeout); soundCountdownTimers = []; }
@@ -785,6 +802,7 @@
       window.sniperAPI.openShop(siteUrl);
     });
 
+    let batchTicket;
     startBtn.addEventListener('click', () => {
       if (!window.sniperAPI) {
         alert('目前是用一般瀏覽器開啟，無法執行搶購程式。請關閉此頁並雙擊專案資料夾中的 start.bat。');
@@ -820,7 +838,7 @@
       saveLastInputs();
       startSoundCountdown(scheduledAt);
       window.sniperAPI.start({
-        siteUrl,
+        batchTicket, siteUrl,
         targetQty,
         items,
         scheduledAt
@@ -834,6 +852,7 @@
 
     function applyBrowserPaneState(visible) {
       document.body.classList.toggle('browser-collapsed', !visible);
+      window.sniperAPI?.layoutChanged();
       browserToggleBtn.innerHTML = `${visible ? '收合瀏覽器' : '展開瀏覽器'} <kbd>F10</kbd>`;
       browserToggleBtn.title = `${visible ? '收合' : '展開'}商店瀏覽器（F10）`;
     }
@@ -932,15 +951,17 @@
       const now = Date.now();
       if (now - (lastShortcutAt.get(key) || 0) < 250) return;
       lastShortcutAt.set(key, now);
-      if (key === 'F10') window.sniperAPI?.toggleBrowser();
+      if (key === 'Shift+F8') document.querySelector('[data-order="startAll"]')?.click();
+      else if (key === 'Shift+F9') window.sniperAPI?.slotCommand('stopAll')?.catch(() => {});
+      else if (key === 'F10') window.sniperAPI?.toggleBrowser();
       else if (key === 'F8' && !startBtn.disabled) startBtn.click();
       else if (key === 'F9' && !stopBtn.disabled) stopBtn.click();
     }
     document.addEventListener('keydown', (event) => {
       const key = event.key.toUpperCase();
-      if (!['F8', 'F9', 'F10'].includes(key) || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      if (!['F8', 'F9', 'F10'].includes(key) || event.ctrlKey || event.metaKey || event.altKey || (event.shiftKey && key === 'F10')) return;
       event.preventDefault();
-      if (!event.repeat) runShortcut(key);
+      if (!event.repeat) runShortcut((event.shiftKey ? 'Shift+' : '') + key);
     });
 
     if (window.sniperAPI) {
@@ -1080,7 +1101,11 @@
         doneSlotsEl.textContent = completedSlots ?? doneSlotsEl.textContent;
         statusPill.className = 'pill ' + (phase !== 'idle' ? phase : '');
 
-        if (phase === 'waiting') {
+        if (phase === 'rechecking') {
+          statusPill.textContent = '唯讀核對購物車';
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+        } else if (phase === 'waiting') {
           statusPill.textContent = '倒數等待中';
           startBtn.disabled = true;
           stopBtn.disabled = false;
@@ -1123,6 +1148,26 @@
       statusPill.style.color = 'var(--amber)';
       logsEl.innerHTML = '<div class="log-warn">目前以一般瀏覽器開啟，搶購功能無法連接主程式。請關閉此頁並雙擊專案資料夾中的 start.bat。</div>';
     }
+    window.orderDraft = {
+      read() {
+        return { siteUrl: document.getElementById('siteUrl').value, items: document.getElementById('items').value,
+          targetQty: document.getElementById('targetQty').value, timerEnabled, date: runDate.value, time: runTime.value };
+      },
+      apply(draft) {
+        const url = document.getElementById('siteUrl');
+        url.value = draft.siteUrl;
+        document.getElementById('items').value = draft.items;
+        document.getElementById('targetQty').value = draft.targetQty;
+        timerEnabled = draft.timerEnabled; runDate.value = draft.date; runTime.value = draft.time;
+        refreshTimerState(); saveTimerSettings(); saveLastInputs();
+        url.dispatchEvent(new Event('input'));
+      },
+      start(draft, epoch) {
+        this.apply(draft); batchTicket = epoch;
+        try { startBtn.click(); } finally { batchTicket = undefined; }
+      }
+    };
   </script>
+  <script src="./slot-panel.js"></script>
 </body>
 </html>

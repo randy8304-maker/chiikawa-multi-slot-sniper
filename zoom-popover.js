@@ -55,11 +55,15 @@ function createZoomPopover(win, registerShortcuts, changeZoom) {
     display();
   }
   win.on('blur', hide);
-  win.on('closed', () => {
+  function dispose() {
+    win.removeListener('blur', hide);
+    win.removeListener('closed', dispose);
+    hide();
     open = false;
     if (view && !view.webContents.isDestroyed()) view.webContents.close();
-  });
-  return { show, hide, setViewport(bounds) {
+  }
+  win.once('closed', dispose);
+  return { show, hide, dispose, setViewport(bounds) {
     const first = !viewport?.width;
     viewport = bounds;
     if (!bounds.width || !bounds.height) hide();

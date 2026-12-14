@@ -86,6 +86,8 @@ test('batch inspection skips only the affected target and honours scheduled and 
   const policy = (code, failedPageReads = 0, scheduled = false) =>
     productInspectionSkip({code}, {scheduled, failedPageReads, batchSize: 13});
   for (const code of ['AMBIGUOUS_PRODUCT','TITLE_MISMATCH','TARGET_NOT_FOUND']) assert.ok(policy(code));
+  assert.equal(policy('NOTICE_UNCONFIRMED'), '注意事項未確認跳過');
+  assert.equal(productInspectionSkip({code:'NOTICE_UNCONFIRMED'}, {batchSize:1}), '');
   assert.equal(policy('PAGE_SCRIPT_ERROR', 2), '');
   assert.ok(policy('PAGE_SCRIPT_ERROR', 3));
   assert.ok(policy('RELEASE_NOT_STARTED'));
