@@ -1,11 +1,11 @@
-const { app, BrowserWindow, WebContentsView, ipcMain, session, safeStorage } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, session, safeStorage, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { URL } = require('url');
 const { classifyProductAvailability, isRetryableAvailabilityError, retryDelayMs, shouldReloadAfterRetry, verificationPollDelayMs } = require('./retry-policy');
 const { extractProductCardsFromDocument, selectMatchingProduct, productInspectionSkip, sameProductTitle } = require('./product-match');
-const { createAiAssistant } = require('./ai-assistant');
+const { createAiAssistant, publicProductPreview } = require('./ai-assistant');
 const { createZoomPopover } = require('./zoom-popover');
 const pocketCart = require('./pocket-cart');
 const { readPocketEvidence, storefrontEndpoint } = require('./pocket-isolation');
@@ -125,9 +125,13 @@ function getAiAssistant() {
   return aiAssistant;
 }
 
-ipcMain.handle('ai:summary', () => getAiAssistant().getSummary());
-ipcMain.handle('ai:save', (_event, payload) => getAiAssistant().save(payload));
-ipcMain.handle('ai:clear', () => getAiAssistant().clear());
+function makeAiTestSample() {
+  const channel = crypto.randomInt(3);
+  const pixel = Buffer.from([0,0,0,255]); // Electron bitmap channels on Windows: BGRA.
+  pixel[channel] = 255;
+  const image = nativeImage.createFromBitmap(Buffer.alloc(64 * 64 * 4, pixel), {width:64,height:64});
+  return {color:['blue','green','red'][channel], url:image.toDataURL()};
+}
 
 function bookmarkStorePath() {
   return path.join(app.getPath('userData'), 'browser-bookmarks.json');
@@ -192,14 +196,57 @@ app.on('will-quit', event => {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function createSlotRuntime({ win: mainWindow, panel, state, guard, publish, isSelected, batchAllowed, scheduledTime, notifyCardChanged }) {
+function createSlotRuntime({ win: mainWindow, panel, state, guard, publish, isSelected, batchAllowed, scheduledTime, notifySettingsChanged }) {
+  panel.ipc.handle('ai:summary', () => getAiAssistant().getSummary());
+  function broadcastAi(summary) {
+    notifySettingsChanged('ai:changed', summary, panel);
+    return summary;
+  }
+  panel.ipc.handle('ai:toggle', (_event, enabled) => broadcastAi(getAiAssistant().setEnabled(enabled)));
+  panel.ipc.handle('ai:clear', () => broadcastAi(getAiAssistant().clear()));
+  let panelProbe;
+  panel.ipc.on('ai:cancel-probe', (_event, id) => {
+    if (panelProbe?.id === id) panelProbe.controller.abort();
+  });
+  for (const action of ['save','test']) panel.ipc.handle('ai:'+action, async (_event, payload, id) => {
+    if (!isSelected()) throw new Error('請在目前槽位操作 AI 設定。');
+    const controller = new AbortController();
+    panelProbe = {id, controller};
+    const log = message => runtimeLog.write({type:'ai-probe', slotId:state.id, message});
+    const onProgress = message => {
+      log(message);
+      if (!panel.isDestroyed()) panel.send('ai:progress', id, message);
+    };
+    const disposed = () => controller.abort();
+    panel.once('destroyed', disposed);
+    try {
+      const assistant = getAiAssistant();
+      const options = {signal:controller.signal, onProgress};
+      if (action === 'save') {
+        const summary = await assistant.save(payload, makeAiTestSample(), options);
+        log('AI 驗證通過，設定已保存。');
+        return broadcastAi(summary);
+      }
+      const result = await assistant.testConnection(payload, makeAiTestSample(), options);
+      log(result.reason);
+      if (result.ok) broadcastAi(result.summary);
+      return result;
+    } catch (error) {
+      // Probe failures carry only fixed diagnostics, never the provider body or the key.
+      log(error.code === 'AI_PROBE_FAILED' ? error.message : 'AI 設定驗證未完成。');
+      throw error;
+    } finally {
+      panel.removeListener('destroyed', disposed);
+      if (panelProbe?.controller === controller) panelProbe = null;
+    }
+  });
   panel.ipc.handle('card:summary', getSavedCardSummary);
   for (const [channel, change] of [['card:save', saveCardDetails], ['card:clear', clearCardDetails]]) {
     panel.ipc.handle(channel, (_event, payload) => {
       change(payload);
       cardRevision++;
       const summary = getSavedCardSummary();
-      notifyCardChanged(summary);
+      notifySettingsChanged('card:changed', summary);
       return summary;
     });
   }
@@ -222,6 +269,7 @@ let runTerminal = '';
 let aiRescueUsedThisRun = false;
 let cardAutofillInProgress = false;
 let manualFillRevision = 0;
+let shopDocumentRevision = 0;
 let shopNavigationLoading = false;
 let shopBoundsUpdateInProgress = false;
 let shopBoundsUpdatePending = false;
@@ -485,6 +533,7 @@ function watchShopNavigation(contents) {
   contents.on('did-navigate-in-page', checkLoginForm);
   contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
     if (!isMainFrame || contents !== shopContents()) return;
+    ++shopDocumentRevision;
     ++manualFillRevision;
     protectPage(_url, true);
     if (!isRunning && !terminalPage(_url)) runTerminal = '';
@@ -1139,7 +1188,7 @@ async function checkShopResponse(read) {
 
 async function inspectCaptchaPage(read) {
   const contents = shopContents();
-  if (!contents) return { isCaptcha: false };
+  if (!contents) return { unreadable: true };
   try {
     return await (read || (script => contents.executeJavaScript(script)))(`(() => {
       const title = document.title || '';
@@ -1157,14 +1206,23 @@ async function inspectCaptchaPage(read) {
     })()`);
   } catch (error) {
     if (read) throw error;
-    return { isCaptcha: false };
+    return { unreadable: true };
   }
 }
 
 async function waitForCaptchaToClear(read, onPause) {
   let announced = false;
+  let failedReads = 0;
   while (!stopFlag) {
-    const captcha = await inspectCaptchaPage(read);
+    let captcha;
+    try { captcha = await inspectCaptchaPage(read); }
+    catch (error) { if (!announced) throw error; captcha = {unreadable:true}; }
+    if (captcha.unreadable) {
+      if (++failedReads >= 4) throw new Error('頁面暫時無法讀取，無法確認驗證狀態，請手動檢查。');
+      if (!await waitWithStop(750)) break;
+      continue;
+    }
+    failedReads = 0;
     if (captcha.loginWall) {
       protectPage(shopContents().getURL(), false, true);
       throw new Error('商店要求手動登入。');
@@ -2518,19 +2576,43 @@ async function openStoreSearchForm() {
 async function attemptAiProductRescue({ origin, keyword, cards, catalogCache, reason }) {
   const assistant = getAiAssistant();
   if (!assistant.isEnabled() || aiRescueUsedThisRun || stopFlag) return null;
+  const contents = shopContents();
+  if (!contents || contents.isDestroyed()) return null;
+  const run = state.runId, revision = shopDocumentRevision, url = contents.getURL();
+  const current = () => !disposed && isRunning && !stopFlag && !runTerminal && !state.blocked && !state.atCheckout &&
+    run === state.runId && contents === shopContents() && !contents.isDestroyed() &&
+    revision === shopDocumentRevision && contents.getURL() === url && !terminalPage(url) && !loginPage(url);
+  if (!current()) return null;
+  await waitForCaptchaToClear();
+  if (!current() || !assistant.isEnabled()) return null;
   aiRescueUsedThisRun = true;
   state.ai = 1; publish();
   emitLog(`[偵測到意外狀況，調用AI輔助功能] ${reason}；最多嘗試一次，只協助商品定位。`, 'warn');
   emitStatus({ phase: 'ai-rescue' });
   const restoreStatus = () => { if (isRunning && !stopFlag) emitStatus({ phase: 'running' }); };
-  const result = await assistant.rescue({ keyword, candidates: (cards || []).slice(0, 12), reason });
+  const safeCandidates = (cards || []).slice(0, 12);
+  let image = null;
+  if (safeCandidates.length) {
+    let timer;
+    try {
+      const code = '(' + publicProductPreview.toString() + ')(' + JSON.stringify(safeCandidates.map(c=>c.href)) + ')';
+      image = await Promise.race([contents.executeJavaScriptInIsolatedWorld(1001,[{code}]),
+        new Promise(resolve=>{timer=setTimeout(()=>resolve(null),450);})]);
+    } catch { /* Unsupported or replaced document: retain text rescue. */ }
+    finally { clearTimeout(timer); }
+  }
+  if (!current() || !assistant.isEnabled()) return null;
+  if (image) emitLog('AI 商品定位附帶本槽公開商品縮圖。', 'info');
+  const result = await assistant.rescue({ keyword, candidates:safeCandidates, image, signal:controller?.signal });
+  if (!current() || !assistant.isEnabled()) return null;
+  await waitForCaptchaToClear();
+  if (!current()) return null;
   if (!result.ok) {
     emitLog(`AI 安全降級：${result.reason}；回到原購物流程。`, 'warn');
     if (isRunning) emitStatus({ phase: 'ai-degraded' });
     restoreStatus();
     return null;
   }
-  const safeCandidates = (cards || []).slice(0, 12);
   if (result.candidateIndex >= 0) {
     const selected = safeCandidates[result.candidateIndex];
     try {
@@ -2543,10 +2625,11 @@ async function attemptAiProductRescue({ origin, keyword, cards, catalogCache, re
     } catch (_) {}
   }
   for (const query of result.searchQueries || []) {
-    if (stopFlag) break;
+    if (!current()) return null;
     emitLog(`AI 接手救援：以簡化關鍵字「${query.slice(0, 80)}」查詢商品索引，結果仍需原流程核對。`, 'info');
     try {
       const found = await findShopifyProductJson(origin, keyword, catalogCache, query);
+      if (!current()) return null;
       if (found) {
         const foundUrl = new URL(found.href);
         if (foundUrl.origin === origin && /\/products?\/[^/?#]+/i.test(foundUrl.pathname)) {

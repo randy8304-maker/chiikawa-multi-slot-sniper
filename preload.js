@@ -1,5 +1,25 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+let activeAiRequest;
+async function invokeAiProbe(channel, payload) {
+  if (activeAiRequest) throw new Error('本槽已有驗證進行中。');
+  const id = crypto.randomUUID();
+  activeAiRequest = id;
+  let timer;
+  try {
+    const watchdog = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        ipcRenderer.send('ai:cancel-probe', id);
+        reject(new Error('主程序未在 19 秒內完成回覆，請重新測試。'));
+      }, 19000);
+    });
+    return await Promise.race([watchdog, ipcRenderer.invoke(channel, {apiKey:payload?.apiKey}, id)]);
+  } finally {
+    clearTimeout(timer);
+    activeAiRequest = undefined;
+  }
+}
+
 contextBridge.exposeInMainWorld('sniperAPI', {
   version: process.argv.find(arg => arg.startsWith('--helper-version='))?.slice('--helper-version='.length),
   slotId: process.argv.find(arg => arg.startsWith('--order-slot='))?.slice('--order-slot='.length) || 'A',
@@ -34,7 +54,13 @@ contextBridge.exposeInMainWorld('sniperAPI', {
   saveCardDetails: (payload) => ipcRenderer.invoke('card:save', payload),
   clearCardDetails: () => ipcRenderer.invoke('card:clear'),
   getAiSettings: () => ipcRenderer.invoke('ai:summary'),
-  saveAiSettings: (payload) => ipcRenderer.invoke('ai:save', payload),
+  testAiSettings: payload => invokeAiProbe('ai:test', payload),
+  onAiProgress: cb => ipcRenderer.on('ai:progress', (_event, id, message) => {
+    if (activeAiRequest === id) cb(message);
+  }),
+  onAiSettings: cb => ipcRenderer.on('ai:changed', (_event, summary) => cb(summary)),
+  saveAiSettings: (payload) => invokeAiProbe('ai:save', payload),
+  toggleAiSettings: enabled => ipcRenderer.invoke('ai:toggle', enabled === true),
   clearAiSettings: () => ipcRenderer.invoke('ai:clear'),
   exportErrorReport: (report) => ipcRenderer.invoke('diagnostics:export-error', report),
   onLog: (cb) => ipcRenderer.on('sniper:log', (_e, d) => cb(d)),

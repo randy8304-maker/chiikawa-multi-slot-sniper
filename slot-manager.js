@@ -30,9 +30,9 @@ function manageSlots(win, createRuntime) {
     const data = snapshot();
     for (const { panel } of slots.values()) if (!panel.isDestroyed()) panel.send('slots:update', data);
   }
-  function notifyCardChanged(summary) {
+  function notifySettingsChanged(channel, summary, sourcePanel) {
     for (const { panel } of slots.values()) {
-      if (!panel.isDestroyed()) panel.send('card:changed', summary);
+      if (panel !== sourcePanel && !panel.isDestroyed()) panel.send(channel, summary);
     }
   }
   function select(id) {
@@ -144,7 +144,7 @@ function manageSlots(win, createRuntime) {
       win.contentView.addChildView(view);
     }
     const panel = view?.webContents || win.webContents;
-    const runtime = createRuntime({ win, panel, state, guard, publish, scheduledTime, notifyCardChanged, isSelected: () => selected === id,
+    const runtime = createRuntime({ win, panel, state, guard, publish, scheduledTime, notifySettingsChanged, isSelected: () => selected === id,
       batchAllowed: value => value === revision });
     const entry = { state, runtime, panel, view };
     slots.set(id, entry);

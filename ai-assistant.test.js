@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createAiAssistant, cleanCandidate, validateEndpoint, inferProvider, GEMINI_ENDPOINT, GEMINI_MODEL } = require('./ai-assistant');
+const { createAiAssistant, cleanCandidate, DEFAULT_ENDPOINT, DEFAULT_MODEL, inferProvider, GEMINI_ENDPOINT, GEMINI_MODEL } = require('./ai-assistant');
 
 function fakeStorage() {
   return {
@@ -15,21 +15,37 @@ function fakeStorage() {
   };
 }
 
-test('AI settings default off and persist encrypted without exposing API key in summary', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sniper-ai-'));
-  const filePath = path.join(dir, 'ai.enc');
-  try {
-    const assistant = createAiAssistant({ safeStorage: fakeStorage(), filePath });
-    assert.equal(assistant.getSummary().enabled, false);
-    const saved = assistant.save({ enabled: true, endpoint: 'https://ai.example/v1/chat/completions', model: 'test-model', apiKey: 'secret-test-key' });
-    assert.equal(saved.enabled, true);
-    assert.equal(saved.keyConfigured, true);
-    assert.equal(JSON.stringify(saved).includes('secret-test-key'), false);
-    assert.equal(fs.readFileSync(filePath).includes(Buffer.from('secret-test-key')), false);
-    const reloaded = createAiAssistant({ safeStorage: fakeStorage(), filePath });
-    assert.equal(reloaded.load().enabled, true);
-    assert.equal(reloaded.getSummary().model, 'test-model');
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+const sample = {color:'blue',url:'data:image/png;base64,test'};
+const key = 'sk-proj-unit-test';
+function response(value) {
+  return {ok:true,json:async()=>({choices:[{message:{content:JSON.stringify(value)}}]})};
+}
+
+// Load previous encrypted settings to exercise upgrades through the production read path.
+function seed(assistant, filePath, settings = {}) {
+  fs.writeFileSync(filePath, fakeStorage().encryptString(JSON.stringify({enabled:true,apiKey:key,...settings})));
+  return assistant.load();
+}
+
+test('save verifies both modalities, ignores old/custom destinations and reloads the verified model', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'ai-save-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const filePath = path.join(dir,'ai.enc');
+  const urls = [];
+  const assistant = createAiAssistant({filePath,safeStorage:fakeStorage(),fetchImpl:async(url,options)=>{
+    urls.push(url);
+    const {model,messages} = JSON.parse(options.body);
+    assert.equal(model,DEFAULT_MODEL);
+    return response(typeof messages[0].content === 'string' ? {status:'ready'} : {color:'blue'});
+  }});
+  assert.equal(assistant.getSummary().enabled,false);
+  seed(assistant,filePath,{endpointOverride:'https://other.invalid',modelOverride:'old'});
+  const saved = await assistant.save({apiKey:key,model:'forged',endpoint:'https://other.invalid'},sample);
+  assert.deepEqual(urls,[DEFAULT_ENDPOINT,DEFAULT_ENDPOINT]);
+  assert.equal(saved.enabled,true);
+  assert.equal(saved.model,DEFAULT_MODEL);
+  assert.ok(!JSON.stringify(saved).includes(key) && !fs.readFileSync(filePath).includes(key));
+  assert.deepEqual(createAiAssistant({filePath,safeStorage:fakeStorage()}).load(),saved);
 });
 
 test('AI rescue sends only sanitized product hints and parses candidate suggestions', async () => {
@@ -44,13 +60,13 @@ test('AI rescue sends only sanitized product hints and parses candidate suggesti
         return { ok: true, json: async () => ({ choices: [{ message: { content: '{"candidateIndex":0,"searchQueries":["Mascot clinic"]}' } }] }) };
       }
     });
-    assistant.save({ enabled: true, endpoint: 'https://ai.example/v1/chat/completions', model: 'test-model', apiKey: 'secret-test-key' });
+    seed(assistant,filePath);
     const result = await assistant.rescue({
       keyword: 'Clinic mascot', reason: 'not found',
       candidates: [{ title: 'Clinic mascot', imageText: 'photo', cardText: 'Contact me at user@example.com card 4111 1111 1111 1111 https://shop.example' }]
     });
     assert.deepEqual(result, { ok: true, candidateIndex: 0, searchQueries: ['Mascot clinic'] });
-    assert.equal(request.headers.Authorization, 'Bearer secret-test-key');
+    assert.equal(request.headers.Authorization, 'Bearer ' + key);
     const serialized = JSON.stringify(request.body);
     assert.equal(serialized.includes('user@example.com'), false);
     assert.equal(serialized.includes('4111 1111 1111 1111'), false);
@@ -70,59 +86,34 @@ test('candidate index still points to the correct page card when earlier cards h
         return { ok: true, json: async () => ({ choices: [{ message: { content: '{"candidateIndex":1,"searchQueries":[]}' } }] }) };
       }
     });
-    assistant.save({ enabled: true, endpoint: 'https://ai.example/v1/chat/completions', apiKey: 'test-key' });
+    seed(assistant,path.join(dir,'ai.enc'));
     const result = await assistant.rescue({ keyword: 'target', candidates: [{ title: '', imageText: '' }, { title: 'Target product', imageText: '' }] });
     assert.equal(result.candidateIndex, 1);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('API key prefixes infer Gemini or OpenAI defaults while manual values take precedence', async () => {
-  assert.equal(inferProvider(`AIza${'A'.repeat(32)}`).id, 'gemini');
-  assert.equal(inferProvider(`AQ.${'A'.repeat(24)}`).id, 'gemini');
-  assert.equal(inferProvider('sk-proj-test-key').id, 'openai');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sniper-ai-infer-'));
-  try {
-    let used;
-    const assistant = createAiAssistant({
-      safeStorage: fakeStorage(), filePath: path.join(dir, 'ai.enc'),
-      fetchImpl: async (url, options) => {
-        used = { url, body: JSON.parse(options.body) };
-        return { ok: true, json: async () => ({ choices: [{ message: { content: '{"candidateIndex":-1,"searchQueries":[]}' } }] }) };
-      }
-    });
-    assistant.save({ enabled: true, apiKey: `AIza${'A'.repeat(32)}` });
-    assert.equal(assistant.getSummary().autoConfig, true);
-    assert.equal(assistant.getSummary().endpoint, GEMINI_ENDPOINT);
-    assert.equal(assistant.getSummary().model, GEMINI_MODEL);
-    await assistant.rescue({ keyword: 'target' });
-    assert.equal(used.url, GEMINI_ENDPOINT);
-    assert.equal(used.body.model, GEMINI_MODEL);
-    assistant.save({ enabled: true, apiKey: `AIza${'A'.repeat(32)}`, endpoint: 'https://proxy.example/v1/chat/completions', model: 'custom-model' });
-    assert.equal(assistant.getSummary().autoConfig, false);
-    await assistant.rescue({ keyword: 'target' });
-    assert.equal(used.url, 'https://proxy.example/v1/chat/completions');
-    assert.equal(used.body.model, 'custom-model');
-    assistant.save({ enabled: true, apiKey: 'sk-ant-test' });
-    assert.equal((await assistant.rescue({ keyword: 'target' })).ok, false);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+test('only recognized OpenAI and Gemini keys select official endpoints', () => {
+  for (const key of ['AIza'+'A'.repeat(32),'AQ.'+'a'.repeat(24)]) assert.equal(inferProvider(key).endpoint,GEMINI_ENDPOINT);
+  assert.equal(inferProvider(key).endpoint,DEFAULT_ENDPOINT);
+  for (const key of ['sk-or-v1-abc','sk-ant-abc','unknown']) assert.equal(inferProvider(key).endpoint,'');
 });
 
-test('disabled, missing-key, invalid endpoint, timeout and API auth errors fail closed', async () => {
-  assert.throws(() => validateEndpoint('http://example.com/api'), /HTTPS/);
-  assert.throws(() => validateEndpoint('https://user:pass@example.com/api'), /不可包含帳密/);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sniper-ai-fail-'));
-  const filePath = path.join(dir, 'ai.enc');
-  try {
-    const assistant = createAiAssistant({ safeStorage: fakeStorage(), filePath, fetchImpl: async () => { throw Object.assign(new Error('timeout'), { name: 'AbortError' }); } });
-    assert.equal((await assistant.rescue({ keyword: 'x' })).ok, false);
-    assistant.save({ enabled: true, endpoint: 'https://ai.example/v1/chat/completions', apiKey: '' });
-    assert.match((await assistant.rescue({ keyword: 'x' })).reason, /API 未輸入/);
-    assistant.save({ enabled: true, endpoint: 'https://ai.example/v1/chat/completions', apiKey: 'key' });
-    assert.match((await assistant.rescue({ keyword: 'x' })).reason, /逾時/);
-    const unauthorized = createAiAssistant({ safeStorage: fakeStorage(), filePath: path.join(dir, 'unauthorized.enc'), fetchImpl: async () => ({ ok: false, status: 401 }) });
-    unauthorized.save({ enabled: true, endpoint: 'https://ai.example/v1/chat/completions', apiKey: 'bad' });
-    assert.match((await unauthorized.rescue({ keyword: 'x' })).reason, /API 未輸入／或填錯/);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+test('rescue keeps single-attempt fallback for 503, unauthorized, timeout, disabled and missing keys', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'ai-fast-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const filePath = path.join(dir,'ai.enc');
+  const outcomes = [503,401,new DOMException('','TimeoutError')];
+  const assistant = createAiAssistant({safeStorage:fakeStorage(),filePath,fetchImpl:async()=>{
+    const status = outcomes.shift();
+    if (status instanceof Error) throw status;
+    return {ok:false,status};
+  }});
+  assert.match((await assistant.rescue()).reason,/關閉/);
+  assistant.setEnabled(true);
+  assert.match((await assistant.rescue()).reason,/未輸入/);
+  seed(assistant,filePath);
+  for (const reason of [/503/,/API 未輸入/,/逾時/]) assert.match((await assistant.rescue()).reason,reason);
+  assert.equal(outcomes.length,0);
 });
 
 test('candidate sanitizer removes URLs, email and card-like digit sequences', () => {
@@ -130,4 +121,174 @@ test('candidate sanitizer removes URLs, email and card-like digit sequences', ()
   assert.equal(value.includes('example.test'), false);
   assert.equal(value.includes('user@test.com'), false);
   assert.equal(value.includes('4111 1111 1111 1111'), false);
+});
+
+test('probe separates model, permission, timeout and image errors without saving or reflecting credentials', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'ai-capability-'));
+  t.after(()=>fs.rmSync(dir,{force:true,recursive:true}));
+  const filePath = path.join(dir,'ai.enc');
+  let responses = [];
+  const assistant = createAiAssistant({safeStorage:fakeStorage(),filePath,fetchImpl:async ()=>{
+    const next = responses.shift();
+    if (next instanceof Error) throw next;
+    return typeof next === 'number' ? {ok:false,status:next} :
+      {ok:true,json:async()=>({choices:[{message:{content:JSON.stringify(next)}}]})};
+  }});
+  const sample = {color:'blue',url:'data:image/png;base64,test'};
+  const draft = {apiKey:key};
+  for (const [reply, expected] of [[401,/金鑰/],[403,/權限/],[404,/模型/],[429,/額度/]]) {
+    responses = reply === 404 ? [404,404] : [reply];
+    assert.match((await assistant.testConnection(draft,sample)).reason,expected);
+  }
+  responses = [Object.assign(new Error('test-secret'),{name:'TimeoutError'})];
+  assert.match((await assistant.testConnection(draft,sample)).reason,/逾時/);
+  responses = [{status:'ready'},{color:'red'},{status:'ready'},{color:'green'}];
+  const fail = await assistant.testConnection(draft,sample);
+  assert.ok(fail.textOK && !fail.ok);
+  assert.equal(fs.existsSync(filePath),false);
+  responses = [503,503];
+  assert.match((await assistant.testConnection(draft,sample)).reason,/503.*忙碌/);
+  responses = [503,{status:'ready'},{color:'blue'}];
+  const alternate = await assistant.testConnection(draft,sample);
+  assert.match(alternate.reason,/503.*備援/);
+  assert.equal(alternate.summary.preview.model,'gpt-5.4-nano');
+  assert.equal(alternate.summary.keyConfigured,false);
+  assert.equal(fs.existsSync(filePath),false);
+  responses = [{status:'ready'},503,{status:'ready'},{color:'blue'}];
+  const saved = await assistant.save({apiKey:'AQ.'+'A'.repeat(24)},sample);
+  assert.equal(saved.model,'gemini-3.8-flash');
+  assert.equal(saved.endpoint,GEMINI_ENDPOINT);
+  assert.equal(saved.preview,null);
+  responses = [401];
+  await assert.rejects(assistant.save(draft,sample),/401/);
+  assert.deepEqual(assistant.getSummary(),saved);
+});
+
+test('Gemini Free tier probes move to the next Flash model on text or image 429 and stop at exhaustion', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'ai-gemini-quota-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const apiKey = 'AIza'+'A'.repeat(32);
+  const models = ['gemini-3.5-flash-lite','gemini-3.8-flash'];
+  assert.deepEqual(inferProvider(apiKey).models,models);
+  assert.equal(GEMINI_MODEL,models[0]);
+  for (const limited of ['text','image','both models']) {
+    const calls = [];
+    const assistant = createAiAssistant({safeStorage:fakeStorage(),filePath:path.join(dir,'ai.enc'),fetchImpl:async (url, options)=>{
+      assert.equal(url,GEMINI_ENDPOINT);
+      const {model,messages} = JSON.parse(options.body);
+      const stage = typeof messages[0].content === 'string' ? 'text' : 'image';
+      calls.push([model,stage]);
+      if (limited === 'both models' || (model === models[0] && stage === limited)) return {ok:false,status:429};
+      return response(stage === 'text' ? {status:'ready'} : {color:sample.color});
+    }});
+    const result = await assistant.testConnection({apiKey},sample);
+    const attempts = [[models[0],'text']];
+    if (limited === 'image') attempts.push([models[0],'image']);
+    attempts.push([models[1],'text']);
+    if (limited !== 'both models') attempts.push([models[1],'image']);
+    assert.deepEqual(calls,attempts);
+    assert.match(result.reason,/429/);
+    assert.equal(result.ok,limited !== 'both models');
+    assert.equal(assistant.getSummary().preview?.model, result.ok ? models[1] : undefined);
+  }
+});
+
+test('deadlines abort the transport and settle even if headers or the response body never resolve', {timeout:2500}, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'ai-stalled-'));
+  t.after(()=>fs.rmSync(dir,{force:true,recursive:true}));
+  const filePath = path.join(dir,'ai.enc');
+  for (const mode of ['headers','body']) {
+    const progress = [];
+    let signal, finish;
+    const assistant = createAiAssistant({safeStorage:fakeStorage(),filePath,probeRequestMs:mode === 'body' ? 500 : 60,
+      probeTotalMs:mode === 'body' ? 70 : 500, fetchImpl:async (_url,options)=>{
+        signal = options.signal;
+        if (mode === 'body' && typeof JSON.parse(options.body).messages[0].content === 'string') return response({status:'ready'});
+        const stuck = new Promise(resolve=>{finish=resolve;});
+        return mode === 'headers' ? stuck : {ok:true,json:()=>stuck};
+      }});
+    const start = Date.now();
+    await assert.rejects(assistant.save({apiKey:key},sample,{onProgress:s=>progress.push(s)}),
+      mode === 'headers' ? /文字測試.*等待回應.*逾時.*單次上限/ : /圖片測試.*讀取回應內容.*逾時.*整輪上限/);
+    assert.ok(Date.now()-start < 1000);
+    assert.ok(signal.aborted);
+    assert.match(progress.at(-1),/模型 1\/2/);
+    finish(response({color:'blue'}));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(fs.existsSync(filePath),false);
+  }
+});
+
+test('preload releases a lost IPC request and cancels only its own probe', async () => {
+  let api, expire, cancel;
+  const ipc = {invoke:()=>new Promise(()=>{}),send:(...args)=>{cancel=args;}};
+  require('node:vm').runInNewContext(fs.readFileSync(path.join(__dirname,'preload.js'),'utf8'),{
+    require:()=>({contextBridge:{exposeInMainWorld:(_name,value)=>{api=value;}},ipcRenderer:ipc}),
+    crypto:require('node:crypto'),process:{argv:[]},setTimeout:(fn,ms)=>{assert.equal(ms,19000);expire=fn;},clearTimeout(){}
+  });
+  const pending = api.saveAiSettings({apiKey:key});
+  expire();
+  await assert.rejects(pending,/主程序未在 19 秒/);
+  assert.equal(cancel[0],'ai:cancel-probe');
+  assert.ok(cancel[1]);
+  ipc.invoke=async()=>({ok:true});
+  assert.equal((await api.testAiSettings({apiKey:key})).ok,true);
+});
+
+test('clearing settings discards an in-flight successful probe', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'ai-stale-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const filePath = path.join(dir,'ai.enc');
+  let finish;
+  const assistant = createAiAssistant({filePath,safeStorage:fakeStorage(),fetchImpl:async (_url,options)=>{
+    if (typeof JSON.parse(options.body).messages[0].content === 'string')
+      return new Promise(resolve=>{finish=()=>resolve(response({status:'ready'}));});
+    return response({color:'blue'});
+  }});
+  const pending = assistant.save({apiKey:key},sample);
+  assistant.clear();
+  finish();
+  await assert.rejects(pending,/取消/);
+  assert.equal(fs.existsSync(filePath),false);
+});
+
+test('product preview renders only same-origin public catalog images and skips challenge and checkout pages', () => {
+  const {publicProductPreview} = require('./ai-assistant');
+  const origin = 'https://chiikawamarket.jp';
+  const href = origin+'/products/public';
+  const link = {origin,pathname:'/products/public',href};
+  const allowed = {closest:()=>link, complete:true,naturalWidth:100,naturalHeight:80,currentSrc:origin+'/cdn/shop/files/public.jpg'};
+  const drawn = [];
+  const ctx = {fillRect(){},fillText(){},drawImage(img){drawn.push(img.currentSrc);}};
+  const location = {origin,pathname:'/search'};
+  const document = {querySelector:()=>null,querySelectorAll:()=>[{...allowed,currentSrc:origin+'/account/photo.png'},allowed],
+    createElement:()=>({getContext:()=>ctx,toDataURL:()=>'public-preview'})};
+  const render = () => require('node:vm').runInNewContext('('+publicProductPreview.toString()+')(hrefs)',{document,location,hrefs:[href],URL});
+  assert.equal(render(),'public-preview');
+  assert.deepEqual(drawn,[allowed.currentSrc]);
+  document.querySelector=()=>({});
+  assert.equal(render(),null);
+  location.pathname='/checkout';
+  document.querySelector=()=>null;
+  assert.equal(render(),null);
+  assert.equal(drawn.length,1);
+});
+
+test('multimodal rescue exports only selected public fields and drops replies after disabling', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(),'ai-visual-rescue-'));
+  t.after(()=>fs.rmSync(directory,{force:true,recursive:true}));
+  let finish;
+  const assistant = createAiAssistant({safeStorage:fakeStorage(),filePath:path.join(directory,'ai.enc'),
+    fetchImpl:async (_url, options)=>{
+      const content = JSON.parse(options.body).messages[1].content;
+      assert.deepEqual(content[1],{type:'image_url',image_url:{url:'data:image/jpeg;base64,example'}});
+      assert.doesNotMatch(content[0].text,/private-session|private-password/);
+      return new Promise(resolve=>{finish=resolve;});
+    }});
+  seed(assistant,path.join(directory,'ai.enc'));
+  const pending = assistant.rescue({keyword:'target',candidates:[{title:'target Cookie: private-session',cardText:'private-password'}],
+    image:'data:image/jpeg;base64,example'});
+  assistant.setEnabled(false);
+  finish({ok:true,json:async()=>({choices:[{message:{content:'{"candidateIndex":0,"searchQueries":[]}'}}]})});
+  assert.deepEqual(await pending,{ok:false,reason:'AI 設定已變更，已捨棄舊回覆。'});
 });

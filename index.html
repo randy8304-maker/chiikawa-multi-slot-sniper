@@ -346,9 +346,9 @@
           <div class="feature-head"><label for="aiEnabledToggle">AI 輔助（僅卡住時最多嘗試一次）</label><button id="aiEnabledToggle" class="feature-toggle" type="button" aria-pressed="false">AI 輔助：關閉</button></div>
           <div class="field"><label for="aiApiKey">API Key（本機加密保存；留白保留已保存 Key）</label><input id="aiApiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="輸入 API Key" /></div>
           <div id="aiSavedStatus" class="feature-note" role="status" aria-live="polite">AI 設定尚未載入</div>
-          <details class="ai-advanced"><summary>進階設定（模型／API 端點；留白依 Key 自動判斷）</summary><div class="grid-2"><div class="field"><label for="aiModel">模型（選填）</label><input id="aiModel" type="text" placeholder="自動判斷" autocomplete="off" /></div><div class="field"><label for="aiEndpoint">API 端點（選填）</label><input id="aiEndpoint" type="url" placeholder="自動判斷" autocomplete="off" /></div></div></details>
-          <div class="btn-row"><button id="saveAiBtn" class="start" type="button">加密保存 AI 設定</button><button id="clearAiBtn" class="stop" type="button">刪除</button></div>
-          <div class="feature-note">只傳送商品關鍵字與去識別化的商品卡片文字；不會傳送帳密、付款卡號、安全碼、購物車或驗證碼內容。AI 只提供候選建議，原商品頁仍須通過名稱、款式、庫存檢查；逾時／錯誤會回到原流程。</div>
+          <details class="ai-advanced"><summary>自動偵測結果（模型／API 端點）</summary><div class="grid-2"><div class="field"><label for="aiModel">模型</label><input id="aiModel" readonly type="text" placeholder="等待測試或保存" autocomplete="off" /></div><div class="field"><label for="aiEndpoint">API 端點</label><input id="aiEndpoint" readonly type="url" placeholder="等待辨識金鑰" autocomplete="off" /></div></div></details>
+          <div class="btn-row"><button id="saveAiBtn" class="start" type="button">加密保存 AI 設定</button><button id="testAiBtn" class="feature-toggle" type="button">測試 API</button><button id="clearAiBtn" class="stop" type="button">刪除</button></div>
+          <div class="feature-note">儲存新 Key 即啟用。找不到商品時，每槽每輪最多傳送一次去識別化品名與可讀的公開商品縮圖。驗證碼請手動完成。「測試 API」使用合成色塊檢查文字與圖片能力。</div>
         </div>
       </div>
     </div>
@@ -701,39 +701,66 @@
     const aiSavedStatus = document.getElementById('aiSavedStatus');
     const saveAiBtn = document.getElementById('saveAiBtn');
     const clearAiBtn = document.getElementById('clearAiBtn');
+    const testAiBtn = document.getElementById('testAiBtn');
+    let aiEditRevision = 0;
+    document.getElementById('aiPopover').addEventListener('input', () => { aiEditRevision++; });
     let aiEnabled = false;
     function showAiSummary(summary) {
+      aiEditRevision++;
       aiEnabled = summary?.enabled === true;
       aiEnabledToggle.textContent = `AI 輔助：${aiEnabled ? '開啟' : '關閉'}`;
       aiEnabledToggle.classList.toggle('enabled', aiEnabled);
       aiEnabledToggle.setAttribute('aria-pressed', String(aiEnabled));
       aiSettingsBtn.textContent = `AI 輔助：${aiEnabled ? '開' : '關'}`;
       aiSettingsBtn.classList.toggle('enabled', aiEnabled);
-      aiEndpointInput.value = summary?.autoConfig ? '' : (summary?.endpoint || '');
-      aiModelInput.value = summary?.autoConfig ? '' : (summary?.model || '');
-      const providerStatus = summary?.providerSupported === false ? '此 Key 類型目前不支援' : `${summary?.provider || '自動辨識'}${summary?.model ? `／${summary.model}` : ''}`;
+      const detected = summary?.preview || summary;
+      aiEndpointInput.value = detected?.endpoint || '';
+      aiModelInput.value = detected?.model || '';
+      const providerStatus = summary?.keyConfigured && summary.providerSupported === false ? '此 Key 類型目前不支援' : `${summary?.provider || '自動辨識'}${summary?.model ? `／${summary.model}` : ''}`;
       aiSavedStatus.textContent = `${summary?.keyConfigured ? 'API Key 已加密保存' : 'API Key 尚未設定'}；${providerStatus}；${aiEnabled ? '觸發時最多救援一次' : '功能關閉，不會呼叫 AI'}`;
+      if (summary?.preview) aiSavedStatus.textContent += '；欄位顯示尚未保存的測試結果';
     }
-    function aiPayload(enabled = aiEnabled) {
-      return { enabled, apiKey: aiApiKeyInput.value, model: aiModelInput.value, endpoint: aiEndpointInput.value };
-    }
-    if (window.sniperAPI?.getAiSettings) window.sniperAPI.getAiSettings().then(showAiSummary).catch(() => { aiSavedStatus.textContent = 'AI 設定讀取失敗，功能維持關閉。'; });
-    saveAiBtn.addEventListener('click', async () => {
-      saveAiBtn.disabled = true;
+    if (window.sniperAPI?.getAiSettings) window.sniperAPI.getAiSettings().then(summary => {
+      if (!aiEditRevision) showAiSummary(summary);
+    }).catch(() => { if (!aiEditRevision) aiSavedStatus.textContent = 'AI 設定讀取失敗，功能維持關閉。'; });
+    let aiProbeBusy = false;
+    async function runPanelProbe(saving) {
+      if (aiProbeBusy) return;
+      aiProbeBusy = true;
+      const revision = ++aiEditRevision;
+      const buttons = [saveAiBtn, testAiBtn, clearAiBtn, aiEnabledToggle];
+      buttons.forEach(button => { button.disabled = true; });
+      aiApiKeyInput.readOnly = true;
+      aiSavedStatus.textContent = '正在辨識金鑰與選擇模型…';
       try {
-        const summary = await window.sniperAPI.saveAiSettings(aiPayload());
-        aiApiKeyInput.value = '';
-        showAiSummary(summary);
-        aiSavedStatus.textContent += '；設定已加密保存';
+        const payload = {apiKey:aiApiKeyInput.value};
+        if (saving) {
+          const summary = await window.sniperAPI.saveAiSettings(payload);
+          if (revision !== aiEditRevision) return;
+          aiApiKeyInput.value = '';
+          showAiSummary(summary);
+          aiSavedStatus.textContent += '；設定已加密保存';
+        } else {
+          const result = await window.sniperAPI.testAiSettings(payload);
+          if (revision !== aiEditRevision) return;
+          if (result.ok) showAiSummary(result.summary);
+          aiSavedStatus.textContent = result.reason + (result.summary?.preview ? ' 請加密保存以啟用這組金鑰。' : '');
+        }
       } catch (error) {
-        aiSavedStatus.textContent = cardErrorMessage(error, '無法安全保存 AI 設定。');
-      } finally { saveAiBtn.disabled = false; restoreControlEditing(); }
-    });
+        if (revision === aiEditRevision) aiSavedStatus.textContent = cardErrorMessage(error, '無法完成 AI 設定驗證。');
+      } finally {
+        aiProbeBusy = false;
+        aiApiKeyInput.readOnly = false;
+        buttons.forEach(button => { button.disabled = false; });
+        restoreControlEditing();
+      }
+    }
+    testAiBtn.addEventListener('click', () => runPanelProbe(false));
+    saveAiBtn.addEventListener('click', () => runPanelProbe(true));
     aiEnabledToggle.addEventListener('click', async () => {
       aiEnabledToggle.disabled = true;
       try {
-        const summary = await window.sniperAPI.saveAiSettings(aiPayload(!aiEnabled));
-        aiApiKeyInput.value = '';
+        const summary = await window.sniperAPI.toggleAiSettings(!aiEnabled);
         showAiSummary(summary);
       } catch (error) {
         aiSavedStatus.textContent = cardErrorMessage(error, '無法更新 AI 開關。');

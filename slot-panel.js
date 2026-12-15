@@ -3,6 +3,9 @@
 (() => {
   const api = window.sniperAPI;
   if (!api?.slotState) return;
+  // Other slots receive only the public detection result. Preserve any key being edited here.
+  api.onAiSettings?.(showAiSummary);
+  api.onAiProgress?.(message => { if (aiProbeBusy) aiSavedStatus.textContent = message; });
   const id = api.slotId;
   const el = name => document.getElementById(name);
   const phases = { idle: '○ 待命', running: '◉ 進行中', cart: '✓ 已入車', login: '! 待登入',

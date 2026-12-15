@@ -70,7 +70,34 @@ test('Electron single window isolates three panels, storefront sessions, visible
   // Inert local documents, no product, cart handler, order or external request.
   let checkoutSubmissions = 0, cartReads = 0, cartPages = 0, cartWrites = 0;
   let evidenceMode;
+  let hangGemini, abortedProbeReplies = 0;
   const server = require('node:http').createServer((req, res) => {
+    if (req.url === '/ai-probe') {
+      let body = '';
+      req.on('data', chunk => {body += chunk;});
+      req.on('end', async () => {
+        try {
+          const {model,messages} = JSON.parse(body);
+          const image = Array.isArray(messages[0].content);
+          if (model === 'gemini-3.5-flash-lite' && hangGemini) {
+            if (hangGemini === 'headers' || image) {
+              res.on('close', () => { if (!res.writableEnded) abortedProbeReplies++; });
+              if (image) { res.writeHead(200, {'Content-Type':'application/json'}); res.write('{'); }
+            } else res.end(JSON.stringify({choices:[{message:{content:'{"status":"ready"}'}}]}));
+            return;
+          }
+          if (model === 'gpt-5.4-mini') { res.writeHead(503); res.end(); return; }
+          assert.ok(['gpt-5.4-nano','gemini-3.5-flash-lite'].includes(model));
+          const content = messages[0].content;
+          const reply = typeof content === 'string' ? {status:'ready'} : await app.evaluate(({nativeImage}, url) => {
+            const pixel = nativeImage.createFromDataURL(url).toBitmap();
+            return {color:['blue','green','red'][pixel.subarray(0,3).indexOf(255)]};
+          }, content[1].image_url.url);
+          res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(reply)}}]}));
+        } catch { res.writeHead(400); res.end(); }
+      });
+      return;
+    }
     if (req.url === '/cart.js' && evidenceMode) {
       cartReads++;
       const slot = /example=([ABC])/.exec(req.headers.cookie || '')?.[1] || 'new';
@@ -95,6 +122,44 @@ test('Electron single window isolates three panels, storefront sessions, visible
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
   const origin = 'http://127.0.0.1:' + server.address().port;
+  await t.test('AI panel probes unsaved credentials and enables on save', async () => {
+    await page.click('#aiSettingsBtn');
+    await app.evaluate((_electron, origin) => {
+      const fetch = globalThis.fetch;
+      globalThis.fetch = (url, options) => {
+        if (url === 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions' &&
+            options.headers.Authorization === 'Bearer AQ.'+'A'.repeat(24)) return fetch(origin+'/ai-probe',options);
+        if (url !== 'https://api.openai.com/v1/chat/completions') return fetch(url,options);
+        if (options.headers.Authorization !== 'Bearer sk-proj-local-test') throw Error('Unexpected fixture credential');
+        return fetch(origin+'/ai-probe',options);
+      };
+    }, origin);
+    await page.fill('#aiApiKey','AQ.'+'A'.repeat(24));
+    for (const [button, mode, phase] of [['#saveAiBtn','headers','文字測試 · 等待回應'],['#testAiBtn','body','圖片測試 · 讀取回應內容']]) {
+      hangGemini = mode;
+      const started = Date.now();
+      await page.click(button);
+      await page.waitForFunction(phase => document.querySelector('#aiSavedStatus').textContent.includes(phase), phase);
+      assert.equal(await page.locator(button).isDisabled(),true);
+      await page.waitForFunction(()=>document.querySelector('#aiSavedStatus').textContent.includes('逾時') &&
+        !document.querySelector('#saveAiBtn').disabled && !document.querySelector('#testAiBtn').disabled, null, {timeout:10500});
+      assert.ok(Date.now()-started < 11000);
+      assert.equal((await page.evaluate(()=>sniperAPI.getAiSettings())).keyConfigured,false);
+    }
+    assert.equal(abortedProbeReplies,2);
+    hangGemini = null;
+    await page.fill('#aiApiKey','sk-proj-local-test');
+    await page.locator('#aiPopover summary').click();
+    for (const id of ['aiEndpoint','aiModel']) assert.equal(await page.locator('#'+id).isEditable(), false);
+    await page.click('#testAiBtn');
+    await page.waitForFunction(()=>document.querySelector('#aiSavedStatus').textContent.includes('文字與圖片辨識測試均通過'));
+    assert.equal((await page.evaluate(()=>sniperAPI.getAiSettings())).keyConfigured,false);
+    await page.click('#saveAiBtn');
+    await page.waitForFunction(()=>document.querySelector('#aiEnabledToggle').getAttribute('aria-pressed')==='true');
+    assert.equal(await page.inputValue('#aiModel'),'gpt-5.4-nano');
+    assert.equal(await page.inputValue('#aiEndpoint'),'https://api.openai.com/v1/chat/completions');
+    await page.keyboard.press('Escape');
+  });
   const inPanel = (id, script) => app.evaluate(async ({webContents}, {id,script}) => {
     for (const wc of webContents.getAllWebContents()) {
       if (!wc.getURL().endsWith('/index.html')) continue;
@@ -153,6 +218,34 @@ test('Electron single window isolates three panels, storefront sessions, visible
   await command('A','add'); await waitPanel('B'); await checkTimer('B',schedule);
   await checkCard('B',firstCard);
   await command('B','add'); await waitPanel('C'); await checkTimer('C',schedule);
+  await t.test('AI settings propagate on creation, key replacement, toggling, tab selection and deletion', async () => {
+    async function checkAll(enabled, model, endpoint) {
+      for (const id of ['A','B','C']) {
+        const state = await inPanel(id, `(async () => {
+          const s = await sniperAPI.getAiSettings();
+          return [s.enabled,s.keyConfigured,s.model,s.endpoint,aiEnabledToggle.getAttribute('aria-pressed'),
+            aiModelInput.value,aiEndpointInput.value,aiApiKeyInput.value];
+        })()`);
+        assert.deepEqual(state,[enabled,Boolean(model),model,endpoint,String(enabled),model,endpoint,''],id);
+      }
+    }
+    const openai = 'https://api.openai.com/v1/chat/completions';
+    const gemini = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+    await checkAll(true,'gpt-5.4-nano',openai);
+    await command('C','select','B');
+    await inPanel('B', 'aiApiKeyInput.value="AQ."+"A".repeat(24); saveAiBtn.click()');
+    await page.waitForFunction(()=>aiModelInput.value==='gemini-3.5-flash-lite');
+    await checkAll(true,'gemini-3.5-flash-lite',gemini);
+    await command('B','select','C');
+    for (const enabled of [false,true]) {
+      await inPanel('C','aiEnabledToggle.click()');
+      await page.waitForFunction(enabled=>aiEnabledToggle.getAttribute('aria-pressed')===String(enabled), enabled);
+      await checkAll(enabled,'gemini-3.5-flash-lite',gemini);
+    }
+    await inPanel('C','document.querySelector("#clearAiBtn").click()');
+    await page.waitForFunction(()=>!document.querySelector('#aiModel').value);
+    await checkAll(false,'','');
+  });
   await t.test('payment card changes propagate to all three trusted panels', async () => {
     await checkCard('C',firstCard);
     await inPanel('C','sniperAPI.clearCardDetails()');
