@@ -8,7 +8,8 @@ Windows x64 購物幫手。在同一個視窗中，最多可用 A、B、C 三槽
 
 ## 操作流程
 
-<img width="2551" height="1395" alt="購物幫手的槽位列、商品輸入區、即時紀錄與內嵌商店視窗" src="https://github.com/user-attachments/assets/73230d24-b338-40b8-afcb-f2f06ed3f843" />
+<img width="1546" height="953" alt="image" src="https://github.com/user-attachments/assets/cdbad4d9-e496-43eb-9d75-595b8c1b1a95" />
+
 
 1. 選擇槽位及商店。內建商店包括[吉伊卡哇本舖](https://chiikawamarket.jp/)、[吉伊卡哇口袋商店](https://chiikawa-pocket-goods-store.com/pre-registration/)、[ちいかわもぐもぐ本舗](https://chiikawamogumogu.shop/) 與 [ナガノマーケット](https://nagano-market.jp/)。
 2. 在「網站商品／系列頁網址」輸入網址，也可從「最愛」帶入。需要登入時，在該槽的商店視窗手動登入。
