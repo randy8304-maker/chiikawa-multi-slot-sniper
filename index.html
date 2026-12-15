@@ -312,7 +312,7 @@
       <div id="timerPopover" class="settings-popover" role="region" aria-label="定時設定" hidden>
         <div class="feature-box">
           <div class="feature-head">
-            <label for="timerToggle">定時開始</label>
+            <label for="timerToggle">全域定時（所有槽位）</label>
             <button id="timerToggle" class="feature-toggle" type="button" aria-pressed="false">定時功能：關閉</button>
           </div>
           <div id="timerFields" class="timer-fields" hidden>
@@ -381,7 +381,8 @@
     <div class="error-export-content">
       <h2 id="errorExportTitle">匯出錯誤資料</h2>
       <p>確定要匯出最近流程資料嗎？優先選最近一次錯誤流程；若沒有錯誤流程則選最近一次正常流程。尚無流程紀錄時不會傳送。</p>
-      <p>確認後會將執行紀錄與目前程式畫面截圖傳送至 Discord。匯出的圖片會隱去網址列、卡片與 API Key 欄位。登入與結帳頁的商店畫面會從圖片中省略；其他頁面會遮住表單欄位與內嵌框架。一般文字仍可能含個資，請先檢查畫面。</p>
+      <p>確認後會將流程診斷、目前程式截圖與本槽近期流程紀錄傳送至 Discord。程式從最近三份流程檔案擷取本槽最多 300 筆紀錄，遮罩後另附 JSONL 檔；查無紀錄時仍會傳送診斷與截圖。</p>
+      <p>截圖會遮住控制台輸入欄與原始紀錄，並省略登入及結帳頁的商店畫面。其他商店頁面會遮住表單與內嵌框架，一般文字仍可能含個資，請先檢查畫面。</p>
       <div class="error-export-actions"><button id="cancelErrorExportBtn" type="button">取消</button><button id="confirmErrorExportBtn" class="stop" type="button">確認</button></div>
     </div>
   </dialog>
@@ -523,6 +524,7 @@
     stopBtn.addEventListener('click', clearSoundCountdown);
     window.sniperAPI?.onSlots(slots => soundPack?.onSlots(slots));
     window.sniperAPI?.onStatus(status => {
+      if ('scheduledAt' in status) startSoundCountdown(status.scheduledAt);
       if (status.phase === 'idle') clearSoundCountdown();
       soundPack?.onStatus(status);
     });
@@ -571,8 +573,18 @@
       }
     }, true);
 
+    const ownsTimerStorage = (window.sniperAPI?.slotId || 'A') === 'A';
+    function readTimerSettings() {
+      return {enabled:timerEnabled, date:runDate.value, time:runTime.value};
+    }
+    function persistTimerSettings(value) {
+      if (!ownsTimerStorage) return;
+      try { localStorage.setItem(TIMER_SETTINGS_KEY, JSON.stringify(value)); } catch (_) {}
+    }
     function saveTimerSettings() {
-      try { localStorage.setItem(TIMER_SETTINGS_KEY, JSON.stringify({ enabled: timerEnabled, date: runDate.value, time: runTime.value })); } catch (_) {}
+      const value = readTimerSettings();
+      persistTimerSettings(value);
+      window.sniperAPI?.syncTimer(value);
     }
     function refreshTimerState() {
       timerToggle.textContent = `定時功能：${timerEnabled ? '開啟' : '關閉'}`;
@@ -584,7 +596,7 @@
       timerBadge.classList.toggle('enabled', timerEnabled);
     }
     try {
-      const savedTimer = JSON.parse(localStorage.getItem(TIMER_SETTINGS_KEY) || 'null');
+      const savedTimer = ownsTimerStorage && JSON.parse(localStorage.getItem(TIMER_SETTINGS_KEY) || 'null');
       if (savedTimer && typeof savedTimer === 'object') {
         runDate.value = /^\d{4}-\d{2}-\d{2}$/.test(savedTimer.date || '') ? savedTimer.date : '';
         runTime.value = /^\d{2}:\d{2}(?::\d{2})?$/.test(savedTimer.time || '') ? savedTimer.time : '';
@@ -592,6 +604,14 @@
       }
     } catch (_) {}
     refreshTimerState();
+    window.sniperAPI?.onTimer(value => {
+      timerEnabled = value.enabled;
+      runDate.value = value.date;
+      runTime.value = value.time;
+      refreshTimerState();
+      persistTimerSettings(value);
+    });
+    window.sniperAPI?.syncTimer(readTimerSettings(), true);
 
     function localDateValue(date) {
       return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -660,15 +680,19 @@
       cardNumberInput.disabled = false;
       cardNumberInput.readOnly = false;
     });
+    let cardRevision = -1;
     function showCardSummary(summary) {
-      cardSavedStatus.textContent = summary?.saved ? `已加密保存 •••• ${summary.lastFour}（${summary.expiry}）` : '尚未保存';
+      if (!summary || summary.revision <= cardRevision) return;
+      cardRevision = summary.revision;
+      setCardFeedback(summary.saved ? `已加密保存 •••• ${summary.lastFour}（${summary.expiry}）` : '尚未保存');
       cardBadge.textContent = summary?.saved ? `•••• ${summary.lastFour}` : '未保存';
       cardBadge.classList.toggle('enabled', Boolean(summary?.saved));
-      if (summary?.saved) {
-        if (!cardExpiryInput.value) cardExpiryInput.value = summary.expiry || '';
-        if (!cardholderInput.value) cardholderInput.value = summary.cardholder || '';
-      }
+      cardNumberInput.value = '';
+      cardExpiryInput.value = summary.expiry || '';
+      cardholderInput.value = summary.cardholder || '';
+      document.querySelector('[data-order="fillCard"]').disabled = !summary.saved;
     }
+    window.sniperAPI?.onCardChanged?.(showCardSummary);
     if (window.sniperAPI?.getCardSummary) window.sniperAPI.getCardSummary().then(showCardSummary).catch(() => {});
     const aiEnabledToggle = document.getElementById('aiEnabledToggle');
     const aiApiKeyInput = document.getElementById('aiApiKey');
@@ -733,11 +757,8 @@
           expiry: cardExpiryInput.value,
           cardholder: cardholderInput.value
         });
-        cardNumberInput.value = '';
-        cardExpiryInput.value = summary.expiry || cardExpiryInput.value;
-        cardholderInput.value = summary.cardholder || cardholderInput.value;
         showCardSummary(summary);
-        setCardFeedback(`卡片資料已加密保存 •••• ${summary.lastFour}；安全碼不會保存。`, 'success');
+        if (summary.revision === cardRevision) setCardFeedback(`卡片資料已加密保存 •••• ${summary.lastFour}；安全碼不會保存。`, 'success');
       } catch (error) {
         setCardFeedback(cardErrorMessage(error, '無法安全保存卡片資料。'), 'error');
       } finally {
@@ -748,11 +769,9 @@
     clearCardBtn.addEventListener('click', async () => {
       clearCardBtn.disabled = true;
       try {
-        showCardSummary(await window.sniperAPI.clearCardDetails());
-        cardNumberInput.value = '';
-        cardExpiryInput.value = '';
-        cardholderInput.value = '';
-        setCardFeedback('已刪除保存資料；可立即重新輸入。', 'success');
+        const summary = await window.sniperAPI.clearCardDetails();
+        showCardSummary(summary);
+        if (summary.revision === cardRevision) setCardFeedback('已刪除保存資料；可立即重新輸入。', 'success');
       } catch (error) {
         setCardFeedback(cardErrorMessage(error, '無法刪除保存的卡片資料。'), 'error');
       } finally {
@@ -802,7 +821,7 @@
       window.sniperAPI.openShop(siteUrl);
     });
 
-    let batchTicket;
+    let batchStart;
     startBtn.addEventListener('click', () => {
       if (!window.sniperAPI) {
         alert('目前是用一般瀏覽器開啟，無法執行搶購程式。請關閉此頁並雙擊專案資料夾中的 start.bat。');
@@ -828,20 +847,11 @@
         return;
       }
 
-      let scheduledAt = null;
-      if (timerEnabled) {
-        if (!runDate.value || !runTime.value) return alert('請選擇定時日期與時間');
-        const localDateTime = new Date(`${runDate.value}T${runTime.value}`);
-        if (Number.isNaN(localDateTime.getTime())) return alert('定時日期或時間無效');
-        scheduledAt = localDateTime.getTime();
-      }
       saveLastInputs();
-      startSoundCountdown(scheduledAt);
       window.sniperAPI.start({
-        batchTicket, siteUrl,
+        batchTicket:batchStart?.ticket, useGlobalTimer:!batchStart, scheduledAt:batchStart?.scheduledAt, siteUrl,
         targetQty,
-        items,
-        scheduledAt
+        items
       });
     });
 
@@ -1151,20 +1161,19 @@
     window.orderDraft = {
       read() {
         return { siteUrl: document.getElementById('siteUrl').value, items: document.getElementById('items').value,
-          targetQty: document.getElementById('targetQty').value, timerEnabled, date: runDate.value, time: runTime.value };
+          targetQty: document.getElementById('targetQty').value };
       },
       apply(draft) {
         const url = document.getElementById('siteUrl');
         url.value = draft.siteUrl;
         document.getElementById('items').value = draft.items;
         document.getElementById('targetQty').value = draft.targetQty;
-        timerEnabled = draft.timerEnabled; runDate.value = draft.date; runTime.value = draft.time;
-        refreshTimerState(); saveTimerSettings(); saveLastInputs();
+        saveLastInputs();
         url.dispatchEvent(new Event('input'));
       },
-      start(draft, epoch) {
-        this.apply(draft); batchTicket = epoch;
-        try { startBtn.click(); } finally { batchTicket = undefined; }
+      start(draft, ticket, scheduledAt) {
+        this.apply(draft); batchStart = {ticket, scheduledAt};
+        try { startBtn.click(); } finally { batchStart = undefined; }
       }
     };
   </script>

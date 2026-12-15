@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { createRuntimeLog } = require('./runtime-log');
 const { buildReportMessage, createDiscordErrorReporter, createRunHistory, initErrorReportUI, redactText } = require('./discord-error-reporter');
 
 test('permanent export button sits beside sound control and preserves activity layout', () => {
@@ -45,6 +46,48 @@ test('reporter only sends when explicitly called and includes text plus PNG mult
   assert.equal(captured.options.method, 'POST');
   assert.match(captured.options.body.get('payload_json'), /test error/);
   assert.equal(captured.options.body.get('files[0]').type, 'image/png');
+});
+
+test('export reads the recent disk journal for one slot, sanitizes old rows and attaches valid JSONL', async t => {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'diagnostic-journal-'));
+  t.after(() => fs.rmSync(dir,{recursive:true,force:true}));
+  const log = createRuntimeLog(dir);
+  assert.deepEqual(await log.recentSlotLog('A'), {text:'',count:0});
+  const base = {slotId:'B', time:'2025-01-01T01:00:00Z',type:'log',runId:1,level:'error'};
+  const messages = [
+    'Cookie: session=never-cookie; other=never-second',
+    '{"cvv":"987","password":"never password"}',
+    'https://never-user:never-auth@example.org/cart?session=never-session',
+    'Authorization: Basic bmV2ZXI=', '卡號：4111 1111 1111 1111',
+    'Set-Cookie: x=never; Expires=tomorrow', '證據 https://discord.com/api/webhooks/123/never-token',
+    '讀取失敗 _shopify_s=never; path=/', 'security code: 987', 'CVV 987'
+  ];
+  const raw = messages.map(message => JSON.stringify({...base, message, request:{secret:'never-field'}}));
+  for (let i=1;i<=3;i++) {
+    fs.writeFileSync(path.join(dir,'flow-2020-01-0'+i+'T00-00-00.000-123.jsonl'),
+      i===1 ? JSON.stringify({...base,message:'too old'}) : raw.join('\n')+'\n{partial');
+  }
+  fs.writeFileSync(path.join(dir,'test-output.log'), 'never-export-an-arbitrary-file');
+  log.write({...base,slotId:'A',message:'wrong slot'});
+  log.write({...base,message:'latest error'});
+  const journal = await log.recentSlotLog('B'); // also flushes writes still queued
+  assert.equal(journal.count,messages.length*2+1);
+  const rows = journal.text.trimEnd().split('\n').map(JSON.parse);
+  assert.ok(rows.every(row=>row.slotId==='B' && !row.request));
+  assert.equal(rows.at(-1).message,'latest error');
+  const forbidden = /never|987|4111|bmV2ZXI|too old|wrong slot|partial/;
+  assert.doesNotMatch(journal.text,forbidden);
+  let body;
+  const reporter = createDiscordErrorReporter({webhookUrl:'https://discord.invalid/test',
+    fetchImpl:async (_url, request)=>{ body=request.body; return {ok:true}; }});
+  await reporter.send({report:{slotId:'B',logs:messages},png:Buffer.alloc(8),journal});
+  const payload = JSON.parse(body.get('payload_json'));
+  assert.doesNotMatch(payload.content,forbidden);
+  assert.deepEqual(payload.allowed_mentions.parse,[]);
+  assert.equal(payload.attachments[1].filename,body.get('files[1]').name);
+  assert.equal(await body.get('files[1]').text(),journal.text);
+  for (let i=0;i<310;i++) log.write({...base,message:'event '+i});
+  assert.equal((await log.recentSlotLog('B')).count,300);
 });
 
 test('run history prefers the latest error; otherwise it selects latest normal flow, or none', () => {

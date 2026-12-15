@@ -31,7 +31,7 @@
         const slot = document.createElement('strong');
         slot.textContent = '槽位 ' + targetId;
         const detail = document.createElement('span');
-        detail.textContent = '覆寫商店、網址、品名、件數與定時';
+        detail.textContent = '覆寫商店、網址、品名與件數';
         row.append(slot, detail);
         return row;
       }));

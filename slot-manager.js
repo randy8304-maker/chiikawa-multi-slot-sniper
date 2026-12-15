@@ -12,6 +12,11 @@ function manageSlots(win, createRuntime) {
   let revision = 0;
   let dialogOpen = false;
   let voice;
+  let timer;
+  function scheduledTime() {
+    if (!timer) return NaN;
+    return timer.enabled ? Date.parse(timer.date + 'T' + timer.time) : null;
+  }
   const guard = createCartGuard(() => [...slots.values()].map(entry => entry.runtime), () => closedOrders.values());
   function snapshot() {
     return { selected, slots: [...slots.values()].map(({ state: s }) => ({
@@ -24,6 +29,11 @@ function manageSlots(win, createRuntime) {
     if (win.isDestroyed()) return;
     const data = snapshot();
     for (const { panel } of slots.values()) if (!panel.isDestroyed()) panel.send('slots:update', data);
+  }
+  function notifyCardChanged(summary) {
+    for (const { panel } of slots.values()) {
+      if (!panel.isDestroyed()) panel.send('card:changed', summary);
+    }
   }
   function select(id) {
     if (!slots.has(id) || selected === id) return;
@@ -88,17 +98,18 @@ function manageSlots(win, createRuntime) {
     try {
       if (action === 'startAll') {
         const generation = revision;
+        const scheduledAt = scheduledTime();
         const targets = [...slots.values()].filter(t => canRequestStart(t.state));
         const drafts = await Promise.all(targets.map(t => t.panel.executeJavaScript('window.orderDraft.read()')));
         await Promise.all(targets.map(async (t, i) => {
           const d = drafts[i];
           if (generation !== revision || !canRequestStart(t.state) || !d.items.trim()) return;
           if (!shareableUrl(d.siteUrl) || !Number.isSafeInteger(Number(d.targetQty)) || Number(d.targetQty) < 1 ||
-              (d.timerEnabled && (!d.date || !d.time || !Number.isFinite(Date.parse(d.date + 'T' + d.time))))) {
+              Number.isNaN(scheduledAt)) {
             t.runtime.warn('全部啟動略過本槽：請檢查商店網址、件數與定時。');
             return;
           }
-          await t.panel.executeJavaScript('window.orderDraft.start(' + JSON.stringify(d) + ',' + generation + ')');
+          await t.panel.executeJavaScript('window.orderDraft.start(' + JSON.stringify(d) + ',' + generation + ',' + JSON.stringify(scheduledAt) + ')');
         }));
         return;
       }
@@ -133,11 +144,25 @@ function manageSlots(win, createRuntime) {
       win.contentView.addChildView(view);
     }
     const panel = view?.webContents || win.webContents;
-    const runtime = createRuntime({ win, panel, state, guard, publish, isSelected: () => selected === id,
+    const runtime = createRuntime({ win, panel, state, guard, publish, scheduledTime, notifyCardChanged, isSelected: () => selected === id,
       batchAllowed: value => value === revision });
     const entry = { state, runtime, panel, view };
     slots.set(id, entry);
     panel.ipc.handle('slots:state', snapshot);
+    panel.ipc.on('slots:timer', (_event, value, initializing) => {
+      // Only A boots from persistent control-panel storage. A new B/C asks
+      // for the current value without seeding it from an empty partition.
+      if (initializing && (timer || id !== 'A')) {
+        if (timer) panel.send('slots:timer', timer);
+        return;
+      }
+      if ((!initializing && selected !== id) || typeof value?.enabled !== 'boolean' ||
+          typeof value.date !== 'string' || typeof value.time !== 'string') return;
+      timer = {enabled:value.enabled, date:value.date, time:value.time};
+      for (const sibling of slots.values()) {
+        if (sibling !== entry && !sibling.panel.isDestroyed()) sibling.panel.send('slots:timer', timer);
+      }
+    });
     panel.ipc.handle('slots:sound', (_event, value, initializing) => {
       if (!voice || !initializing) {
         if (!value || typeof value.enabled !== 'boolean' || !Number.isFinite(value.volume)) return voice;

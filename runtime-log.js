@@ -44,7 +44,47 @@ function createRuntimeLog(directory) {
     }).finally(() => { pending--; });
   }
 
-  return { write, flush:() => queue, get pending() { return pending; } };
+  async function recentSlotLog(slotId) {
+    if (!['A', 'B', 'C'].includes(slotId)) throw new Error('無效的紀錄槽位。');
+    await queue;
+    let entries;
+    try { entries = await fs.readdir(directory, {withFileTypes:true}); }
+    catch (error) { if (error.code === 'ENOENT') return {text:'', count:0}; throw error; }
+    const names = entries.filter(entry => entry.isFile() &&
+      /^flow-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}-\d+\.jsonl$/.test(entry.name))
+      .map(entry => entry.name).sort().slice(-3);
+    const rows = [];
+    for (const name of names) {
+      const handle = await fs.open(path.join(directory, name), 'r');
+      try {
+        const {size} = await handle.stat();
+        const buffer = Buffer.alloc(Math.min(size, 256 * 1024));
+        const offset = size - buffer.length;
+        const {bytesRead} = await handle.read(buffer, 0, buffer.length, offset);
+        const lines = buffer.toString('utf8', 0, bytesRead).split('\n');
+        if (offset) lines.shift(); // The tail can begin in the middle of a record.
+        for (const line of lines) {
+          let row;
+          try { row = JSON.parse(line); } catch { continue; }
+          if (row?.slotId !== slotId || !Number.isSafeInteger(row.runId) ||
+              !['run-start','log','status','slot-closed'].includes(row.type) ||
+              typeof row.time !== 'string' || !Number.isFinite(Date.parse(row.time))) continue;
+          const record = {source:name, time:new Date(row.time).toISOString(), slotId, runId:row.runId, type:row.type};
+          for (const key of ['targetCount','quantity','remainingTarget','totalTarget','completedSlots']) {
+            if (Number.isSafeInteger(row[key])) record[key] = row[key];
+          }
+          for (const key of ['phase','slotPhase','level']) {
+            if (typeof row[key] === 'string' && /^[a-z-]{1,32}$/.test(row[key])) record[key] = row[key];
+          }
+          if (typeof row.message === 'string') record.message = safeMessage(row.message).slice(0, 2000);
+          rows.push(JSON.stringify(record));
+        }
+      } finally { await handle.close(); }
+    }
+    const latest = rows.slice(-300);
+    return {text:latest.length ? latest.join('\n') + '\n' : '', count:latest.length};
+  }
+  return { write, flush:() => queue, recentSlotLog, get pending() { return pending; } };
 }
 
 module.exports = { createRuntimeLog };

@@ -122,7 +122,45 @@ test('Electron single window isolates three panels, storefront sessions, visible
     }
     throw Error('Missing confirmation for '+id);
   }
-  await command('A','add'); await waitPanel('B'); await command('B','add'); await waitPanel('C');
+  const schedule = {enabled:true, date:'2099-05-22', time:'12:34:56'};
+  async function checkTimer(id, value) {
+    const expected = value.enabled ? value.date + ' ' + value.time : '關閉';
+    for (let i=0;i<60;i++) {
+      const settings = await inPanel(id, '[readTimerSettings(),document.querySelector("#timerBadge").textContent]');
+      if (settings[1] === expected) {
+        assert.deepEqual(settings[0],value);
+        return;
+      }
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    assert.fail('Timer did not synchronize to slot ' + id);
+  }
+  await page.locator('#timerSettingsBtn').click();
+  await page.locator('#timerToggle').click();
+  await page.locator('#runDate').fill(schedule.date);
+  await page.locator('#runTime').fill(schedule.time);
+  await page.locator('#runTime').press('Tab');
+  await page.keyboard.press('Escape');
+  async function checkCard(id, expected) {
+    const fields = await inPanel(id, `['cardBadge','cardNumber','cardExpiry','cardholder'].map(
+      key => { const el=document.getElementById(key); return key==='cardBadge' ? el.textContent : el.value; })`);
+    assert.deepEqual(fields, expected);
+  }
+  const firstCard = ['•••• 1111','','12/29','Test One'];
+  const nextCard = ['•••• 4444','','10/30','Test Two'];
+  const clearedCard = ['未保存','','',''];
+  await inPanel('A', 'sniperAPI.saveCardDetails({number:"4111111111111111",expiry:"1229",cardholder:"Test One"})');
+  await command('A','add'); await waitPanel('B'); await checkTimer('B',schedule);
+  await checkCard('B',firstCard);
+  await command('B','add'); await waitPanel('C'); await checkTimer('C',schedule);
+  await t.test('payment card changes propagate to all three trusted panels', async () => {
+    await checkCard('C',firstCard);
+    await inPanel('C','sniperAPI.clearCardDetails()');
+    for (const id of ['A','B','C']) await checkCard(id,clearedCard);
+    const summary = await inPanel('B','sniperAPI.saveCardDetails({number:"5555555555554444",expiry:"1030",cardholder:"Test Two"})');
+    assert.equal(summary.number, undefined);
+    for (const id of ['A','B','C']) await checkCard(id,nextCard);
+  });
   await t.test('three slots keep their navigation and summary outside the compact activity log', async () => {
     for (const id of ['A','B','C']) {
       assert.equal(await inPanel(id, 'document.querySelector(".activity-panel [data-order=select], #otherOrders") === null'), true);
@@ -156,7 +194,7 @@ test('Electron single window isolates three panels, storefront sessions, visible
       await page.getByRole('button', {name: '複製設定至其他槽'}).click();
       await dialog.waitFor();
       assert.deepEqual(await dialog.locator('li strong').allTextContents(), ['槽位 B', '槽位 C']);
-      assert.deepEqual(await dialog.locator('li span').allTextContents(), Array(2).fill('覆寫商店、網址、品名、件數與定時'));
+      assert.deepEqual(await dialog.locator('li span').allTextContents(), Array(2).fill('覆寫商店、網址、品名與件數'));
       assert.ok(await dialog.evaluate(el => parseFloat(getComputedStyle(el).paddingLeft) >= 16));
       const cancel = dialog.getByRole('button', {name: '取消'});
       assert.ok(await cancel.evaluate(el => document.activeElement === el));
@@ -180,13 +218,24 @@ test('Electron single window isolates three panels, storefront sessions, visible
     assert.equal(await inPanel(id, '!!document.querySelector("#orderIdentity, [data-order=renew]")'), false);
     assert.equal(await inPanel(id, 'document.querySelector("#cardPopover [data-order=fillCard]").hidden'), true);
   }
-  const draft = {siteUrl:'http://slot-ui.invalid/products/fixture',items:'Fixture（Ａ）',targetQty:'2',timerEnabled:false,date:'',time:''};
+  const draft = {siteUrl:'http://slot-ui.invalid/products/fixture',items:'Fixture（Ａ）',targetQty:'2'};
+  const updated = {...schedule, time:'15:01:02'};
+  await t.test('all timer controls follow edits from B and C without copying order settings or arming slots', async () => {
+    await command('C','select','B');
+    await inPanel('B','document.querySelector("#timerToggle").click()');
+    for (const id of ['A','B','C']) await checkTimer(id,{...schedule,enabled:false});
+    await command('B','select','C');
+    await inPanel('C',`document.querySelector('#timerToggle').click();
+      const clockField=document.querySelector('#runTime'); clockField.value='15:01:02';
+      clockField.dispatchEvent(new Event('change'));`);
+    for (const id of ['A','B','C']) await checkTimer(id,updated);
+    assert.deepEqual(await inPanel('A','JSON.parse(localStorage.getItem(TIMER_SETTINGS_KEY))'),updated);
+    assert.ok((await inPanel('C','sniperAPI.slotState()')).slots.every(s=>!s.busy && s.runId===0));
+  });
   await inPanel('C','orderDraft.apply('+JSON.stringify(draft)+')');
   await Promise.all([command('C','copy'),respond('C','confirm')]);
   assert.equal((await inPanel('B','orderDraft.read()')).items,draft.items);
-  const later = { ...draft, timerEnabled:true, date:'2099-05-22', time:'12:00:00' };
-  await inPanel('C','orderDraft.apply('+JSON.stringify(later)+')');
-  await Promise.all([command('C','copy'),respond('C','confirm')]);
+  for (const id of ['A','B','C']) await checkTimer(id,updated);
   await command('C','select','A');
   async function states(check) {
     let snapshot;
@@ -221,9 +270,11 @@ test('Electron single window isolates three panels, storefront sessions, visible
       }
       assert.fail('Missing terminal status in running application journal');
     });
+    const displayTime = await app.evaluate((_electron, value)=>new Date(value).toLocaleString(), updated.date+'T'+updated.time);
     for (const slotId of ['A','B','C']) {
       assert.ok(rows.some(r=>r.type==='run-start' && r.slotId===slotId && r.runId===1));
       assert.ok(rows.some(r=>r.phase==='waiting' && r.slotId===slotId && r.runId===1));
+      assert.ok(rows.some(r=>r.slotId===slotId && r.runId===1 && r.message?.includes(displayTime)));
       assert.ok(rows.some(r=>r.slotId===slotId && r.message?.includes('停止')));
     }
   });
@@ -317,8 +368,14 @@ test('Electron single window isolates three panels, storefront sessions, visible
     const zoom = owner.getZoomFactor();
     const point = await owner.executeJavaScript('('+scripts.prepare+')(document.querySelector("#target"),'+zoom+',false,true)');
     const click = await clickStore(owner,point,owner.getURL(),zoom,()=>false);
-    const hits = await Promise.all(['A','B','C'].map(id => list.find(w=>w.getURL().endsWith('/view-'+id)).executeJavaScript('document.querySelector("#target").dataset.hit || ""')));
     if (!click.ok) throw Error(JSON.stringify({click,point,dom:await owner.executeJavaScript('JSON.stringify([document.visibilityState,innerWidth,innerHeight,document.querySelector("#target").getBoundingClientRect(),document.elementFromPoint(20,15)?.tagName])')}));
+    // Electron queues native mouse events. Wait for this one dispatch to reach
+    // the renderer before sampling all three slots.
+    for (let i=0; i<40; i++) {
+      if (await owner.executeJavaScript('document.querySelector("#target").dataset.hit')) break;
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
+    const hits = await Promise.all(['A','B','C'].map(id => list.find(w=>w.getURL().endsWith('/view-'+id)).executeJavaScript('document.querySelector("#target").dataset.hit || ""')));
     return {ok:click.ok,hits};
   },{prepare:prepareStoreButton.toString(),click:dispatchStoreClick.toString(),terminal:terminalPage.toString()});
   assert.deepEqual(background, {ok:true,hits:['','1','']});
@@ -386,6 +443,7 @@ test('Electron single window isolates three panels, storefront sessions, visible
     }; void 0`);
   const exported = await inPanel('B', 'sniperAPI.exportErrorReport({flowType:"normal"})');
   assert.ok(exported.testMode && exported.screenshotBytes > 0);
+  assert.ok(exported.logCount > 0);
   assert.deepEqual(await inPanel('B','window.exportedShopPixel'), [17, 24, 39, 255]);
   await verifyCheckout('B', origin + '/checkout/private');
   // A manual edit remains on the same checkout document after a round trip.
@@ -432,6 +490,9 @@ test('Electron single window isolates three panels, storefront sessions, visible
   await states(rows => !rows.some(row => row.id === 'B'));
   await command('A','add');
   await waitPanel('B');
+  await checkCard('B',nextCard);
+  await inPanel('B','sniperAPI.clearCardDetails()');
+  for (const id of ['A','B','C']) await checkCard(id,clearedCard);
   await inPanel('B','sniperAPI.browserGo('+JSON.stringify(origin+'/view-new')+')');
   const reopenedCookie = await app.evaluate(async ({webContents}, url) => {
     const wc = webContents.getAllWebContents().find(w => w.getURL() === url);
@@ -487,6 +548,8 @@ test('Electron single window isolates three panels, storefront sessions, visible
   await states(rows => rows.length === 1 && rows[0].id === 'A');
   assert.equal((await inPanel('A','sniperAPI.slotState()')).selected, 'A');
   await command('A','add'); await waitPanel('B'); await command('B','add'); await waitPanel('C');
+  for (const id of ['B','C']) await checkTimer(id,updated);
+  for (const id of ['B','C']) await checkCard(id,clearedCard);
   assert.equal((await inPanel('C','sniperAPI.slotState()')).slots.find(s=>s.id==='C').busy, false);
   await inPanel('C','sniperAPI.browserGo('+JSON.stringify(origin+'/view-reopened-C')+')');
   const kept = await app.evaluate(async ({webContents},url) => {
@@ -517,6 +580,16 @@ test('persistent storefront partitions keep separate login cookies across Electr
     try {
       const panel = await app.firstWindow();
       await panel.locator('#startBtn').waitFor();
+      const legacyTimer = {enabled:true, date:'2099-10-15', time:'18:12:05'};
+      if (seed) {
+        await panel.evaluate(()=>sniperAPI.saveCardDetails({number:'4111111111111111',expiry:'1229',cardholder:'Restart Test'}));
+        await panel.evaluate(value=>localStorage.setItem('chiikawa-sniper-timer-settings-v1', JSON.stringify(value)), legacyTimer);
+      } else {
+        await panel.waitForFunction(()=>document.getElementById('cardBadge').textContent === '•••• 1111');
+        await panel.evaluate(()=>sniperAPI.clearCardDetails());
+        assert.equal(fs.existsSync(path.join(profile,'payment-card.enc')),false);
+        assert.deepEqual(await panel.evaluate(()=>readTimerSettings()),legacyTimer);
+      }
       const values = await app.evaluate(async ({session},{partitions,seed}) => {
         const url='https://example.invalid/';
         const values=[];

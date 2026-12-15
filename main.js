@@ -29,6 +29,7 @@ const { manageSlots } = require('./slot-manager');
 const { loginPage, visibleLoginWall, cartEvidence, shareableUrl, merchantKey, recordDispatch, settleDispatch } = require('./slot-safety');
 let browserBookmarks = [];
 let savedCardData = null;
+let cardRevision = 0;
 let aiAssistant = null;
 let storeZoomFactor = 1;
 function appConfigPath() {
@@ -68,8 +69,8 @@ function savedCardPath() {
 }
 
 function getSavedCardSummary() {
-  if (!savedCardData) return { saved: false };
-  return { saved: true, lastFour: savedCardData.number.slice(-4), expiry: savedCardData.expiry, cardholder: savedCardData.cardholder };
+  if (!savedCardData) return { saved: false, revision: cardRevision };
+  return { saved: true, revision: cardRevision, lastFour: savedCardData.number.slice(-4), expiry: savedCardData.expiry, cardholder: savedCardData.cardholder };
 }
 
 function normalizeCardExpiry(value) {
@@ -95,8 +96,7 @@ function loadSavedCardData() {
   } catch (_) { savedCardData = null; }
 }
 
-ipcMain.handle('card:summary', () => getSavedCardSummary());
-ipcMain.handle('card:save', (_event, payload) => {
+function saveCardDetails(payload) {
   if (!safeStorage.isEncryptionAvailable()) throw new Error('此電腦未提供系統加密功能，不能安全保存卡片資料。');
   const number = String(payload?.number || '').replace(/[\s-]/g, '') || savedCardData?.number || '';
   const expiry = normalizeCardExpiry(payload?.expiry) || (!String(payload?.expiry || '').trim() ? savedCardData?.expiry : '');
@@ -107,13 +107,11 @@ ipcMain.handle('card:save', (_event, payload) => {
   const encrypted = safeStorage.encryptString(JSON.stringify({ number, expiry, cardholder }));
   fs.writeFileSync(savedCardPath(), encrypted, { mode: 0o600 });
   savedCardData = { number, expiry, cardholder };
-  return getSavedCardSummary();
-});
-ipcMain.handle('card:clear', () => {
+}
+function clearCardDetails() {
+  fs.rmSync(savedCardPath(), { force: true });
   savedCardData = null;
-  try { fs.rmSync(savedCardPath(), { force: true }); } catch (_) {}
-  return { saved: false };
-});
+}
 
 function aiAssistantPath() {
   return path.join(app.getPath('userData'), 'ai-assistant.enc');
@@ -194,7 +192,17 @@ app.on('will-quit', event => {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function createSlotRuntime({ win: mainWindow, panel, state, guard, publish, isSelected, batchAllowed }) {
+function createSlotRuntime({ win: mainWindow, panel, state, guard, publish, isSelected, batchAllowed, scheduledTime, notifyCardChanged }) {
+  panel.ipc.handle('card:summary', getSavedCardSummary);
+  for (const [channel, change] of [['card:save', saveCardDetails], ['card:clear', clearCardDetails]]) {
+    panel.ipc.handle(channel, (_event, payload) => {
+      change(payload);
+      cardRevision++;
+      const summary = getSavedCardSummary();
+      notifyCardChanged(summary);
+      return summary;
+    });
+  }
 let shopWindow;
 let shopView;
 let zoomPopover;
@@ -772,7 +780,7 @@ async function captureDiagnosticScreenshot() {
     };
   }
   const readLayout = (wc, selector) => wc.executeJavaScript('(' + measure.toString() + ')(' + JSON.stringify(selector) + ')');
-  const panelFields = '#cardNumber,#cardExpiry,#cardholder,#aiApiKey,#cardBadge,#cardSavedStatus,#shopAddress';
+  const panelFields = 'input,textarea,#logs,#slotsGrid,#cardBadge,#cardSavedStatus,#urlBookmarksMenu,#shopToolPanel';
   const panelLayout = await readLayout(panel, panelFields);
   const viewport = await readLayout(panel, '#shopViewport');
   const uiImage = await panel.capturePage();
@@ -838,10 +846,10 @@ async function captureDiagnosticScreenshot() {
 panel.ipc.handle('diagnostics:export-error', async (event, report) => {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== panel) throw new Error('診斷匯出來源無效。');
   if (!isSelected()) throw new Error('請切回此槽後匯出');
-  const png = await captureDiagnosticScreenshot();
+  const [png, journal] = await Promise.all([captureDiagnosticScreenshot(), runtimeLog.recentSlotLog(state.id)]);
   if (!isSelected()) throw new Error('切槽期間已取消匯出');
-  if (process.env.HARRISON_TEST_USER_DATA) return { ok: false, testMode: true, screenshotBytes: png.length, flowType: report?.flowType || 'normal' };
-  return discordErrorReporter.send({ report: { ...report, target: '[槽位 ' + state.id + '] ' + (report?.target || '') }, png });
+  if (process.env.HARRISON_TEST_USER_DATA) return { ok: false, testMode: true, screenshotBytes: png.length, logCount: journal.count, flowType: report?.flowType || 'normal' };
+  return discordErrorReporter.send({ report: { ...report, slotId:state.id }, png, journal });
 });
 
 function emitSlots(slots) {
@@ -2847,7 +2855,7 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
     emitLog('請輸入大於 0 的整數數量。', 'error');
     return;
   }
-  const scheduledAt = cfg.scheduledAt == null ? null : Number(cfg.scheduledAt);
+  const scheduledAt = cfg.useGlobalTimer ? scheduledTime() : (cfg.scheduledAt == null ? null : Number(cfg.scheduledAt));
   if (scheduledAt !== null && !Number.isFinite(scheduledAt)) {
     emitLog('定時日期或時間無效，請重新設定。', 'error');
     return;
@@ -2899,7 +2907,7 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
 
   emitSlots(slots);
   const isWaitingForSchedule = scheduledAt !== null && scheduledAt > Date.now();
-  emitStatus({ phase: isWaitingForSchedule ? 'waiting' : 'running', remainingTarget, totalTarget: items.length, completedSlots });
+  emitStatus({ phase: isWaitingForSchedule ? 'waiting' : 'running', scheduledAt, remainingTarget, totalTarget: items.length, completedSlots });
   emitLog(`本批共 ${items.length} 個不同目標；每個關鍵字設定 ${quantity} 件，使用同一個商店購物車。`, 'success');
   if (repeatedLines > 0) {
     emitLog(`已合併 ${repeatedLines} 行重複關鍵字；同一商品會按重複行數累計數量，並遵守商店單筆上限。`, 'info');

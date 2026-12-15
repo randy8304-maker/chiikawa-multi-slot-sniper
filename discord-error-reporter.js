@@ -8,17 +8,30 @@ const DISCORD_WEBHOOK_URL = Array.from(atob(encodedWebhook), (byte, index) =>
 
 function redactText(value) {
   return String(value ?? '')
+    .replace(/https?:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\S+/gi, '[WEBHOOK REDACTED]')
+    .replace(/(https?:\/\/)[^/\s?#]*@/gi, '$1')
+    .replace(/(https?:\/\/[^\s#]+)#[^\s]*/gi, '$1')
+    .replace(/(\/account\/(?:activate|reset|recover)\/)[^\s]+/gi, '$1[REDACTED]')
+    .replace(/(?:CVV2?|CVC2?|安全碼|セキュリティコード)\s+\d{3,4}\b/gi, '[SECURITY CODE REDACTED]')
+    .replace(/(?:^|[\s"'(;,])(?:session|sid|connect\.sid|_shopify_\w+|csrf(?:token)?|jwt|cart_sig)["']?\s*[:=：][\s\S]*/gi, ' [SESSION REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[TOKEN REDACTED]')
+    .replace(/(?:set-cookie|cookies?|authorization|headers|credentials?|proxy-authorization|(?:access|refresh|id)[_-]?token|session[_-]?id|(?:cvc|cvv|cvn|csc)\d?|security[ _-]?code|安全碼|安全コード|セキュリティコード|帳密|密碼|パスワード)["']?\s*[:=：]\s*[\s\S]*/gi, '[CREDENTIAL REDACTED]')
+    .replace(/\bBasic\s+[A-Za-z0-9+/]+=*/gi, 'Basic [REDACTED]')
+    .replace(/((?:password|passwd|api[_ -]?key|secret|token|card(?:[_ -]?(?:holder|number))?|卡號|カード番号)["']?\s*[:=：]\s*)[\s\S]*/gi, '$1[REDACTED]')
     .replace(/(https?:\/\/[^\s/?#]+\/(?:[^\s/?#]+\/)?(?:checkouts?|cart\/c)\/)[^\s]+/gi, '$1[REDACTED]')
     .replace(/gid:\/\/shopify\/Cart\/[^\s]+/gi, '[CART REDACTED]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
     .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[API KEY REDACTED]')
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[EMAIL REDACTED]')
-    .replace(/\b(?:\d[ -]*?){13,19}\b/g, '[CARD NUMBER REDACTED]')
-    .replace(/((?:password|passwd|api[_ -]?key|secret|token|authorization|card(?:holder|number)?|security[_ -]?code)\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
+    .replace(/(?<!\d)(?:\d[ -]?){11,18}\d(?!\d)/g, '[CARD NUMBER REDACTED]')
     .replace(/(https?:\/\/[^\s?#]+)\?([^\s#]*)/gi, (_match, base, query) => {
-      const safe = new URL(base);
+      let safe;
+      try { safe = new URL(base); } catch { return '[URL REDACTED]'; }
       const params = new URLSearchParams(String(query).replace(/^\?/, ''));
-      for (const key of [...params.keys()]) if (/token|key|secret|password|auth|session|code|email|phone/i.test(key)) params.set(key, '[REDACTED]');
+      for (const key of [...params.keys()]) {
+        if (/^(?:session|token|key|code|email|phone|q|variant|page|step)$/i.test(key)) params.set(key, '[REDACTED]');
+        else params.delete(key);
+      }
       const result = params.toString();
       return result ? `${safe.toString()}?${result}` : safe.toString();
     });
@@ -93,21 +106,27 @@ function createRunHistory({ now = () => new Date() } = {}) {
 
 function createDiscordErrorReporter({ webhookUrl = DISCORD_WEBHOOK_URL, fetchImpl = globalThis.fetch } = {}) {
   return {
-    async send({ report, png }) {
+    async send({ report, png, journal }) {
       if (typeof fetchImpl !== 'function') throw new Error('目前執行環境不支援安全的 HTTPS 傳送。');
       if (!Buffer.isBuffer(png) || png.length < 8 || png.length > 8 * 1024 * 1024) throw new Error('程式畫面截圖無效或超過 8 MB。');
       const form = new FormData();
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
       const filename = `shopping-error-${timestamp}.png`;
+      const attachments = [{ id: 0, filename }];
+      if (journal?.count && journal.text) {
+        const logName = `flow-${report.slotId}-${timestamp}.jsonl`;
+        attachments.push({ id: 1, filename: logName });
+        form.append('files[1]', new Blob([journal.text], {type:'application/x-ndjson'}), logName);
+      }
       form.set('payload_json', JSON.stringify({
         content: buildReportMessage(report),
         allowed_mentions: { parse: [] },
-        attachments: [{ id: 0, filename }]
+        attachments
       }));
       form.append('files[0]', new Blob([png], { type: 'image/png' }), filename);
       const response = await fetchImpl(webhookUrl, { method: 'POST', body: form, signal: AbortSignal.timeout(15000) });
       if (!response.ok) throw new Error(`Discord 回應 HTTP ${response.status}。`);
-      return { ok: true };
+      return { ok: true, logCount: journal?.count || 0 };
     }
   };
 }
@@ -178,7 +197,10 @@ function initErrorReportUI({ document = globalThis.document, api = globalThis.sn
       onNotice(`正在截取並傳送${selected.flowType === 'error' ? '最近一次錯誤流程' : '最近一次正常流程'}資料…`, 'info');
       const result = await api.exportErrorReport(report);
       if (result?.testMode) onNotice(`測試模式：${result.flowType === 'error' ? '錯誤' : '正常'}流程已截取 ${Number(result.screenshotBytes) || 0} bytes；對外傳送已停用。`, 'info');
-      else if (result?.ok) onNotice(`${selected.flowType === 'error' ? '錯誤' : '正常'}流程資料與程式畫面已傳送至 Discord。`, 'success');
+      else if (result?.ok) {
+        const detail = result.logCount ? `已附上本槽 ${result.logCount} 筆流程紀錄。` : '近期檔案中查無本槽紀錄。';
+        onNotice(`${selected.flowType === 'error' ? '錯誤' : '正常'}流程資料與程式畫面已傳送至 Discord。${detail}`, 'success');
+      }
       else throw new Error(result?.error || 'Discord 傳送失敗。');
     } catch (error) {
       onNotice(`錯誤資料匯出失敗：${redactText(error?.message || error)}`, 'error');
