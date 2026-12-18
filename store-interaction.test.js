@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { advanceCartToCheckout, confirmStoreConsents, loadStoreDocument, terminalPage, prepareStoreButton, dispatchStoreClick, requiredCartQuantity, cartItemMatchesExpected, newCartSignal } = require('./store-interaction');
+const { advanceCartToCheckout, confirmStoreConsents, inspectStoreVerification, prepareRecoveredAddPoint, readConsentFields, loadStoreDocument, terminalPage, prepareStoreButton, dispatchStoreClick, requiredCartQuantity, cartItemMatchesExpected, newCartSignal } = require('./store-interaction');
 const { sameProductTitle } = require('./product-match');
 
 // Render cart controls in Chromium and drive the production checkout entry point.
@@ -20,6 +20,36 @@ async function exerciseCartTerms(contents) {
   }
   const styled = '<p>利用規約・プライバシーポリシーへの同意</p><input type="checkbox" id="terms" hidden><label for="terms">□ 同意しました</label>';
   try {
+    await open('<h1>Test item</h1><form action="/cart/add"><input name="id" value="7"><input name="quantity" value="1"><button>カートに入れる</button></form>', '', '/products/fixture');
+    const verification = () => js('(' + inspectStoreVerification + ')(()=>false)');
+    await js('document.title="Verify your browser"');
+    assert.equal((await verification()).isCaptcha,true);
+    await js('document.title="Test item"');
+    assert.equal((await verification()).isCaptcha,false);
+    // A sticky banner covers the centered button. Changing the alignment
+    // exposes the very same button without dismissing or clicking the banner.
+    await js(`(() => {
+      document.body.style.paddingBlock='150vh';
+      const banner=document.createElement('div');
+      banner.style.cssText='position:fixed;inset:40% 0;z-index:99';
+      document.body.append(banner);
+    })()`);
+    const blocked = await js('(' + prepareStoreButton + ')(document.querySelector("form button"),1,false,true)');
+    assert.equal(blocked.issue,'not-reachable');
+    assert.equal(blocked.ok,false);
+    const plan = {url:contents.getURL(), title:'Test item', variant:'7', quantity:1, pointAttempt:'fixture', consentKeys:[]};
+    await js('document.querySelector("form button").__sniperAddAttempt="fixture"');
+    const recover = () => js('(' + prepareRecoveredAddPoint + ')(' + JSON.stringify(plan) +
+      ',"end",1,true,' + prepareStoreButton + ',' + readConsentFields + ',()=>({isCaptcha:window.challenge}))');
+    const recovered = await recover();
+    assert.ok(recovered.ok, recovered.reason);
+    await js('document.querySelector("[name=quantity]").value="2"');
+    assert.equal(await js('window.__sniperCheckAddPoint()'),false);
+    assert.equal((await recover()).ok,false);
+    await js('document.querySelector("[name=quantity]").value="1"; window.challenge=true');
+    assert.equal((await recover()).ok,false);
+    await js('window.challenge=false;const btn=document.querySelector("form button");btn.before(btn.cloneNode(true));void 0');
+    assert.equal((await recover()).ok,false);
     await open(styled + '<label><input id="news" type="checkbox">メールマガジンの利用規約に同意します</label>' +
       '<label><input id="decline" type="checkbox">利用規約に同意しません</label>',
       `const checkout=document.querySelector('[name=checkout]');checkout.disabled=true;
@@ -217,7 +247,7 @@ if (process.versions.electron) {
     };
     assert.deepEqual(await waitForConsentedProduct({...options, inspect}), ready);
     assert.equal(messages.length, 1);
-    await assert.rejects(waitForConsentedProduct({...options, inspect:async()=>({...ready, buttonDisabled:true})}), /加購按鈕仍停用.*逾時/);
+    await assert.rejects(waitForConsentedProduct({...options, inspect:async()=>({...ready, buttonDisabled:true})}), err => err.buttonOnly && err.expected.includes('notice') && /加購按鈕仍停用.*逾時/.test(err.message));
     await assert.rejects(waitForConsentedProduct({...options, inspect:async()=>({...ready, variantId:'2'})}), /款式已變更/);
     let active = true;
     await assert.rejects(waitForConsentedProduct({...options, active:()=>active, inspect:async()=>{active=false; return ready;}}), /流程已切換/);
@@ -286,3 +316,51 @@ if (process.versions.electron) {
     assert.ok(newCartSignal(before,{ count: 2 },'ステッカー'));
   });
 }
+
+require('node:test')('card filling recognizes exact Shop Pay and the four native merchant checkout routes', () => {
+  const { checkoutCardRoute, nativeCheckoutIdentity, pciCardField } = require('./store-interaction');
+  assert.equal(checkoutCardRoute('https://shop.app/checkout/fixture'),'shop-pay');
+  for (const host of ['chiikawamarket.jp','chiikawa-pocket-goods-store.com','chiikawamogumogu.shop','nagano-market.jp']) {
+    assert.equal(checkoutCardRoute('https://' + host + '/checkouts/cn/fixture'),'native');
+  }
+  for (const url of ['https://shop.app.example/checkout/fixture', 'https://chiikawamarket.jp.evil.test/checkouts/cn/fixture',
+    'http://chiikawamarket.jp/checkouts/cn/fixture','https://chiikawamarket.jp/products/item?next=/checkout/']) {
+    assert.equal(checkoutCardRoute(url),'');
+  }
+  const checkout = 'https://chiikawamarket.jp/checkouts/cn/fixture';
+  assert.equal(nativeCheckoutIdentity(checkout), nativeCheckoutIdentity(checkout + '/payment?a=1#card'));
+  assert.notEqual(nativeCheckoutIdentity(checkout), nativeCheckoutIdentity(checkout.replace('fixture','another')));
+  assert.equal(nativeCheckoutIdentity('https://shop.app/checkout/fixture'),'');
+  assert.equal(nativeCheckoutIdentity('https://shop.chiikawa-pocket-goods-store.com/cart/c/fixture'),
+    nativeCheckoutIdentity('https://shop.chiikawa-pocket-goods-store.com/checkouts/cn/fixture'));
+  const pci = 'https://checkout.pci.shopifyinc.com/hosted/';
+  assert.equal(pciCardField(pci + 'number-ltr.html'),'number');
+  assert.equal(pciCardField(pci + 'expiry-rtl.html'),'expiry');
+  assert.equal(pciCardField(pci + 'name.html'),'cardholder');
+  assert.equal(pciCardField(pci + 'verification_value-ltr.html'),'');
+  assert.equal(pciCardField('https://checkout.pci.shopifyinc.com.example/name.html'),'');
+});
+
+require('node:test')('payment writes count only when matching values survive a later read', () => {
+  const { confirmedCheckoutCardFields } = require('./store-interaction');
+  const before = new Map([['number','matching'],['expiry','matching'],['cardholder','preserved']]);
+  const after = new Map([['number','matching'],['expiry','empty'],['cardholder','preserved']]);
+  const writes = new Map([['number',2],['expiry',3]]);
+  assert.deepEqual(confirmedCheckoutCardFields(before,after,writes),{filled:1,preserved:1});
+  assert.deepEqual(confirmedCheckoutCardFields(after,before,writes),{filled:1,preserved:1});
+  assert.deepEqual(confirmedCheckoutCardFields(before,before,writes),{filled:2,preserved:1});
+});
+
+require('node:test')('Pocket dispatch uses only the validated button in its bound product renderer', async () => {
+  const url = 'https://chiikawa-pocket-goods-store.com/products/test/';
+  let marks = 0, calls = 0;
+  const contents = {getURL:()=>url, getZoomFactor:()=>1, isDestroyed:()=>false, isLoadingMainFrame:()=>false,
+    sendInputEvent(){assert.fail('must not send a second or focus-dependent native click');},
+    mainFrame:{async executeJavaScript(code){calls++;assert.match(code,/__sniperActivatePocketAdd/);return true;}}
+  };
+  const target = {ok:true,point:{x:100,y:80}};
+  assert.equal((await dispatchStoreClick(contents,target,url,1,()=>false,()=>marks++,false,true)).submitMode,'scoped-button');
+  assert.equal((await dispatchStoreClick(contents,target,url,1,()=>true,()=>marks++,false,true)).ok,false);
+  assert.equal(marks,1);
+  assert.equal(calls,1);
+});

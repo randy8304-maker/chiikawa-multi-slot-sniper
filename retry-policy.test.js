@@ -101,3 +101,29 @@ test('a dated Mogu Mogu release notice expires at the published minute in Japan'
   assert.equal(classifyProductAvailability({ releaseNotice: '＜2027年2月30日 10:00 発売＞' }, start), 'available-or-unknown');
   assert.equal(classifyProductAvailability({ releaseNotice: '＜2026年12月21日 午後12：00 発売＞' }, Date.parse('2026-12-21T03:00:00Z')), 'available-or-unknown');
 });
+
+test('store admissions enforce a cancellable same-store cap with independent merchants', async () => {
+  const { createStoreTraffic, storeTrafficSettings } = require('./retry-policy');
+  const settings = storeTrafficSettings({HARRISON_STORE_CONCURRENCY:'1', HARRISON_STORE_GAP_MS:'350',
+    HARRISON_STORE_JITTER_MS:'40'});
+  assert.deepEqual(settings,{limit:1,gap:350,jitter:40});
+  const traffic = createStoreTraffic({...settings,gap:20}, () => .5);
+  assert.equal(traffic.spread(100),120);
+  const signal = new AbortController().signal;
+  const release = await traffic.enter('store',signal);
+  const cancelled = new AbortController();
+  let queued = false;
+  const blocked = traffic.enter('store',cancelled.signal, () => { queued = true; });
+  assert.equal(queued,true);
+  const other = await traffic.enter('other',signal);
+  other();
+  cancelled.abort();
+  await assert.rejects(blocked,{name:'AbortError'});
+  release();
+  const second = await traffic.enter('store',signal);
+  second();
+  const started = performance.now();
+  const third = await traffic.enter('store',signal);
+  third();
+  assert.ok(performance.now() - started >= 30);
+});

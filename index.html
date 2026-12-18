@@ -319,7 +319,7 @@
             <div class="field"><label for="runDate">日期</label><input id="runDate" type="date" disabled></div>
             <div class="field"><label for="runTime">時間（時：分：秒）</label><input id="runTime" type="time" step="1" disabled></div>
           </div>
-          <div class="feature-note">使用電腦本地時間。到點開始；暫不可買時會控速重試，排隊期間不重整。需要手動操作時會等待你處理。</div>
+          <div class="feature-note">使用電腦本地時間。到點排入同站佇列；暫不可買時會控速重試，排隊期間不重整。需要手動操作時會等待你處理。</div>
         </div>
       </div>
       <div id="cardPopover" class="settings-popover" role="region" aria-label="付款卡片設定" hidden>
@@ -336,19 +336,19 @@
           <div class="btn-row">
             <button id="saveCardBtn" type="button" class="start">加密保存卡片資料</button>
             <button id="clearCardBtn" type="button" class="stop">刪除</button>
+            <button id="fillCurrentCardBtn" type="button" class="feature-toggle">一鍵填入目前槽位</button>
           </div>
-          <button data-order="fillCard" type="button" class="feature-toggle" hidden>手動填入已存卡片</button>
-          <div class="feature-note">僅本機加密保存卡號、效期與名義人；安全碼不保存。結帳頁不會自動付款，可隨時刪除資料。</div>
+          <div class="feature-note">僅本機加密保存卡號、效期與名義人；安全碼不保存。商店結帳頁停止後會自動填入空白卡片欄位，可隨時刪除資料。</div>
         </div>
       </div>
       <div id="aiPopover" class="settings-popover" role="region" aria-label="AI 輔助設定" hidden>
         <div class="feature-box">
-          <div class="feature-head"><label for="aiEnabledToggle">AI 輔助（僅卡住時最多嘗試一次）</label><button id="aiEnabledToggle" class="feature-toggle" type="button" aria-pressed="false">AI 輔助：關閉</button></div>
+          <div class="feature-head"><label for="aiEnabledToggle">AI 輔助（商品定位與加購按鈕）</label><button id="aiEnabledToggle" class="feature-toggle" type="button" aria-pressed="false">AI 輔助：關閉</button></div>
           <div class="field"><label for="aiApiKey">API Key（本機加密保存；留白保留已保存 Key）</label><input id="aiApiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="輸入 API Key" /></div>
           <div id="aiSavedStatus" class="feature-note" role="status" aria-live="polite">AI 設定尚未載入</div>
           <details class="ai-advanced"><summary>自動偵測結果（模型／API 端點）</summary><div class="grid-2"><div class="field"><label for="aiModel">模型</label><input id="aiModel" readonly type="text" placeholder="等待測試或保存" autocomplete="off" /></div><div class="field"><label for="aiEndpoint">API 端點</label><input id="aiEndpoint" readonly type="url" placeholder="等待辨識金鑰" autocomplete="off" /></div></div></details>
           <div class="btn-row"><button id="saveAiBtn" class="start" type="button">加密保存 AI 設定</button><button id="testAiBtn" class="feature-toggle" type="button">測試 API</button><button id="clearAiBtn" class="stop" type="button">刪除</button></div>
-          <div class="feature-note">儲存新 Key 即啟用。找不到商品時，每槽每輪最多傳送一次去識別化品名與可讀的公開商品縮圖。驗證碼請手動完成。「測試 API」使用合成色塊檢查文字與圖片能力。</div>
+          <div class="feature-note">儲存新 Key 即啟用。找不到商品時，每槽每輪最多傳送一次去識別化品名與可讀的公開商品縮圖。加購按鈕卡住時，每槽每輪另可請 AI 建議一次重讀或捲動位置。驗證碼請手動完成。「測試 API」使用合成色塊檢查文字與圖片能力。</div>
         </div>
       </div>
     </div>
@@ -370,7 +370,11 @@
       <h3>基本操作</h3><p>輸入商品／系列頁網址、每款數量與商品關鍵字（每行一款），按「啟動購物流程」開始。程式會核對商品名稱、可購狀態及商店限購數量；售完或找不到的商品會略過並繼續處理其他目標。</p>
       <h3>排隊、未開賣與限流</h3><p>遇到商店排隊頁時，程式會保留目前頁面並等待商店放行，不會自行重新整理；啟用定時功能時，尚未開賣的商品會依控速策略重試，未啟用定時則略過。HTTP 429 會依 Retry-After 退避。你可隨時按「停止」取消等待。</p>
       <h3>同意與結帳</h3><p>可辨識的商品注意事項與購物車條款會自動勾選。完成加購與購物車數量核對後，程式會開啟結帳頁供你檢查；不會送出訂單或付款。需要登入、選款或遇到無法辨識的商店欄位時，請在商店視窗手動處理。</p>
-      <h3>付款卡片</h3><p>卡號、有效期限與名義人只在本機以 Windows 使用者加密保存；安全碼不保存。僅在結帳頁嘗試填入可辨識欄位，請自行核對資料並手動輸入安全碼。可隨時刪除已保存資料。</p>
+      <h3>五槽與獨立視窗</h3><p>A 固定在主視窗。將 B 至 E 的分頁拖離槽位列放開，可獨立操作。拖回主視窗的槽位列，或按「併回主視窗」，會回到原本的順序。關閉獨立視窗會併回，分頁的 × 才會停止並關閉該槽，保留本機登入資料。</p>
+      <p>每槽使用獨立的商店工作階段。定時共用，請按「全部啟動」排定所有有商品的槽位。F9 停止目前視窗的槽位，Shift+F9 停止全部。若商店同步購物車或無法確認隔離，請先核對。</p>
+      <p>同站流量預設最多 2 槽，進場間隔 650 毫秒並加 0–350 毫秒隨機間隔。可於啟動前透過環境變數 <code>HARRISON_STORE_CONCURRENCY</code>、<code>HARRISON_STORE_GAP_MS</code>、<code>HARRISON_STORE_JITTER_MS</code> 調整。設定不寫入本機。HTTP 429 依商店退讓時間處理。</p>
+      <p>「清空所有槽位購物車」會列出目前各槽商店和件數，確認後只清空可核對的購物車。執行中、等待人工處理或車況未明的槽位會略過。清空後請重新整理商店頁面。</p>
+      <h3>付款卡片</h3><p>卡號、有效期限與名義人只在本機以 Windows 使用者加密保存；安全碼不保存。五槽共用。結帳停止後，已儲存的卡片資料會自動填入商店結帳頁可辨識的空白欄位。Shop Pay 請直接在網站上操作。請自行核對並手動輸入安全碼。可隨時刪除已保存資料。</p>
       <h3>支援範圍</h3><p>已針對 Chiikawa Market、口袋商店、もぐもぐ本舖、ナガノマーケット及一般 Shopify 商品頁提供流程辨識。網站版面或排隊規則改變時，可能需要你手動登入或完成頁面操作。</p>
       <h3>購物流程圖</h3><p>流程圖整理了設定目標、等待開賣、商品比對、購物車核對與驗證碼暫停的處理順序。抵達結帳頁後由你自行檢查。</p>
       <figure class="flow-figure"><img src="assets/shopping-flow.png" alt="駭客龍購物幫手購物流程圖" /><figcaption>購物流程圖（可在此說明視窗內捲動查看）</figcaption></figure>
@@ -528,7 +532,10 @@
       if (status.phase === 'idle') clearSoundCountdown();
       soundPack?.onStatus(status);
     });
-    window.sniperAPI?.onLog(({ msg, level }) => { if (level === 'error' || /加購停止|流程錯誤/.test(msg || '')) soundPack?.play('error'); });
+    window.sniperAPI?.onLog(({ msg, level }) => {
+      if (/^清空購物車：.*CAPTCHA/.test(msg || '')) soundPack?.play('captcha');
+      else if (level === 'error' || /加購停止|流程錯誤/.test(msg || '')) soundPack?.play('error');
+    });
 
     const timerPopover = document.getElementById('timerPopover');
     const cardPopover = document.getElementById('cardPopover');
@@ -564,7 +571,7 @@
     aiSettingsBtn.addEventListener('click', () => toggleSettings('ai'));
     window.sniperAPI?.onSettingsDismiss?.(closeSettings);
     document.addEventListener('pointerdown', (event) => {
-      if (!settingsArea.contains(event.target)) closeSettings();
+      if (!settingsArea.contains(event.target) && !event.target.closest('#detachedCardTools')) closeSettings();
     });
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && (!timerPopover.hidden || !cardPopover.hidden || !aiPopover.hidden || !soundPopover.hidden)) {
@@ -648,6 +655,25 @@
     document.getElementById('siteUrl').addEventListener('input', saveLastInputs);
     document.getElementById('items').addEventListener('input', saveLastInputs);
     const cardSavedStatus = document.getElementById('cardSavedStatus');
+    const fillCurrentCardBtn = document.getElementById('fillCurrentCardBtn');
+    fillCurrentCardBtn.addEventListener('click', async () => {
+      fillCurrentCardBtn.disabled = true;
+      setCardFeedback('正在核對目前槽位的信用卡欄位…');
+      try {
+        const result = await window.sniperAPI?.slotCommand('fillCard');
+        if (result?.reason || !result) {
+          setCardFeedback(result?.reason || '目前無法填入本槽，請稍後再試。', 'error');
+        } else {
+          const remaining = 3 - result.filled - result.preserved;
+          setCardFeedback('本槽已填入 ' + result.filled + '/3 欄' +
+            (result.preserved ? '，保留原有 ' + result.preserved + ' 欄' : '') +
+            (remaining ? '，另有 ' + remaining + ' 欄尚未確認' : '') + '。', result.filled ? 'success' : '');
+        }
+      } catch {
+        setCardFeedback('未能確認本槽填入結果，請手動核對。', 'error');
+      } finally { fillCurrentCardBtn.disabled = false; }
+    });
+
     const cardNumberInput = document.getElementById('cardNumber');
     const cardExpiryInput = document.getElementById('cardExpiry');
     const cardholderInput = document.getElementById('cardholder');
@@ -690,7 +716,6 @@
       cardNumberInput.value = '';
       cardExpiryInput.value = summary.expiry || '';
       cardholderInput.value = summary.cardholder || '';
-      document.querySelector('[data-order="fillCard"]').disabled = !summary.saved;
     }
     window.sniperAPI?.onCardChanged?.(showCardSummary);
     if (window.sniperAPI?.getCardSummary) window.sniperAPI.getCardSummary().then(showCardSummary).catch(() => {});
@@ -876,7 +901,7 @@
 
       saveLastInputs();
       window.sniperAPI.start({
-        batchTicket:batchStart?.ticket, useGlobalTimer:!batchStart, scheduledAt:batchStart?.scheduledAt, siteUrl,
+        batchTicket:batchStart?.ticket, stopRevision:batchStart?.stopRevision, useGlobalTimer:!batchStart, scheduledAt:batchStart?.scheduledAt, siteUrl,
         targetQty,
         items
       });
@@ -988,11 +1013,11 @@
       const now = Date.now();
       if (now - (lastShortcutAt.get(key) || 0) < 250) return;
       lastShortcutAt.set(key, now);
-      if (key === 'Shift+F8') document.querySelector('[data-order="startAll"]')?.click();
+      if (key === 'Shift+F8' && !document.body.classList.contains('slot-detached')) document.querySelector('[data-order="startAll"]')?.click();
       else if (key === 'Shift+F9') window.sniperAPI?.slotCommand('stopAll')?.catch(() => {});
       else if (key === 'F10') window.sniperAPI?.toggleBrowser();
       else if (key === 'F8' && !startBtn.disabled) startBtn.click();
-      else if (key === 'F9' && !stopBtn.disabled) stopBtn.click();
+      else if (key === 'F9') { clearSoundCountdown(); window.sniperAPI?.stop(); }
     }
     document.addEventListener('keydown', (event) => {
       const key = event.key.toUpperCase();
@@ -1198,8 +1223,8 @@
         saveLastInputs();
         url.dispatchEvent(new Event('input'));
       },
-      start(draft, ticket, scheduledAt) {
-        this.apply(draft); batchStart = {ticket, scheduledAt};
+      start(draft, ticket, scheduledAt, stopRevision) {
+        this.apply(draft); batchStart = {ticket, scheduledAt, stopRevision};
         try { startBtn.click(); } finally { batchStart = undefined; }
       }
     };

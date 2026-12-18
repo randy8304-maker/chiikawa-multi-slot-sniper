@@ -63,7 +63,15 @@ function createZoomPopover(win, registerShortcuts, changeZoom) {
     if (view && !view.webContents.isDestroyed()) view.webContents.close();
   }
   win.once('closed', dispose);
-  return { show, hide, dispose, setViewport(bounds) {
+  function setHost(next) {
+    hide();
+    win.off('blur', hide);
+    win.off('closed', dispose);
+    win = next;
+    win.on('blur', hide);
+    win.once('closed', dispose);
+  }
+  return { show, hide, dispose, setHost, setViewport(bounds) {
     const first = !viewport?.width;
     viewport = bounds;
     if (!bounds.width || !bounds.height) hide();

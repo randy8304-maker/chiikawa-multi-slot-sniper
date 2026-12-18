@@ -67,4 +67,58 @@ function verificationPollDelayMs(attempt) {
   return Math.min(1500, 500 * (2 ** Math.min(attempt - 5, 2)));
 }
 
-module.exports = { classifyProductAvailability, isRetryableAvailabilityError, retryDelayMs, shouldReloadAfterRetry, verificationPollDelayMs };
+const { setTimeout: delay } = require('node:timers/promises');
+
+function storeTrafficSettings(env = process.env) {
+  const integer = (key, fallback, min, max) => {
+    const raw = env[key];
+    const value = Number(raw);
+    return raw?.trim() && Number.isInteger(value) ? Math.min(max, Math.max(min, value)) : fallback;
+  };
+  return {
+    limit: integer('HARRISON_STORE_CONCURRENCY', 2, 1, 5),
+    gap: integer('HARRISON_STORE_GAP_MS', 650, 200, 5000),
+    jitter: integer('HARRISON_STORE_JITTER_MS', 350, 0, 2000)
+  };
+}
+
+function createStoreTraffic(settings = storeTrafficSettings(), random = Math.random) {
+  const stores = new Map();
+  const spread = milliseconds => milliseconds + Math.floor(random() * (settings.jitter + 1));
+
+  async function enter(key, signal, onWait) {
+    signal.throwIfAborted();
+    const store = stores.get(key) || { active:0, next:0, pending:[] };
+    stores.set(key, store);
+    const ticket = {};
+    store.pending.push(ticket);
+    let notified = false;
+    try {
+      while (true) {
+        signal.throwIfAborted();
+        const wait = store.next - Date.now();
+        if (store.pending[0] === ticket && store.active < settings.limit && wait <= 0) {
+          store.active++;
+          store.next = Date.now() + spread(settings.gap);
+          let released = false;
+          return () => {
+            if (released) return;
+            released = true;
+            store.active--;
+          };
+        }
+        if (!notified) {
+          notified = true;
+          onWait?.();
+        }
+        await delay(wait > 0 ? Math.min(wait, 100) : 100, undefined, {signal});
+      }
+    } finally {
+      store.pending.splice(store.pending.indexOf(ticket), 1);
+    }
+  }
+
+  return { settings, enter, spread };
+}
+
+module.exports = { classifyProductAvailability, isRetryableAvailabilityError, retryDelayMs, shouldReloadAfterRetry, verificationPollDelayMs, storeTrafficSettings, createStoreTraffic };

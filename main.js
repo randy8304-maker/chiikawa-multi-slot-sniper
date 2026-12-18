@@ -3,19 +3,20 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { URL } = require('url');
-const { classifyProductAvailability, isRetryableAvailabilityError, retryDelayMs, shouldReloadAfterRetry, verificationPollDelayMs } = require('./retry-policy');
+const { classifyProductAvailability, isRetryableAvailabilityError, retryDelayMs, shouldReloadAfterRetry, verificationPollDelayMs, createStoreTraffic } = require('./retry-policy');
 const { extractProductCardsFromDocument, selectMatchingProduct, productInspectionSkip, sameProductTitle } = require('./product-match');
-const { createAiAssistant, publicProductPreview } = require('./ai-assistant');
+const { createAiAssistant, createInteractionRecovery, publicProductPreview } = require('./ai-assistant');
 const { createZoomPopover } = require('./zoom-popover');
 const pocketCart = require('./pocket-cart');
-const { readPocketEvidence, storefrontEndpoint } = require('./pocket-isolation');
-const { advanceCartToCheckout, storefrontProductTitle, readConsentFields, confirmStoreConsents, waitForConsentedProduct, loadStoreDocument, terminalPage, prepareStoreButton, dispatchStoreClick, requiredCartQuantity, cartItemMatchesExpected, newCartSignal } = require('./store-interaction');
+const { pocketCheckout, currentCartReference, pocketStorageUnbound, readPocketEvidence, storefrontEndpoint } = require('./pocket-isolation');
+const { checkoutCardRoute, nativeCheckoutIdentity, pciCardField, applyCheckoutCardField, checkoutCardVisibility, confirmedCheckoutCardFields, advanceCartToCheckout, cartTermsConfirmed, inspectStoreVerification, storefrontProductTitle, readConsentFields, confirmStoreConsents, waitForConsentedProduct, loadStoreDocument, terminalPage, prepareStoreButton, prepareRecoveredAddPoint, dispatchStoreClick, requiredCartQuantity, cartItemMatchesExpected, newCartSignal } = require('./store-interaction');
 const { createDiscordErrorReporter } = require('./discord-error-reporter');
 const { createRuntimeLog } = require('./runtime-log');
 const { isNaganoMarketHost, isNaganoMarketCartPage } = require('./nagano-market');
 
 const APP_DISPLAY_NAME = '駭客龍購物幫手';
 const discordErrorReporter = createDiscordErrorReporter();
+const storeTraffic = createStoreTraffic();
 const runtimeLog = createRuntimeLog(path.join(process.env.HARRISON_TEST_USER_DATA || __dirname, 'logs'));
 app.setName(APP_DISPLAY_NAME);
 // Keep the existing data directory stable so saved bookmarks, zoom and the
@@ -26,10 +27,11 @@ app.setPath('userData', process.env.HARRISON_TEST_USER_DATA
   : path.join(app.getPath('appData'), 'Harrison Shopping Assistant'));
 
 const { manageSlots } = require('./slot-manager');
-const { loginPage, visibleLoginWall, cartEvidence, shareableUrl, merchantKey, recordDispatch, settleDispatch } = require('./slot-safety');
+const { selectCartMerchant, refreshCartHold, supportedStore, loginPage, visibleLoginWall, cartEvidence, shareableUrl, merchantKey, recordDispatch, settleDispatch } = require('./slot-safety');
 let browserBookmarks = [];
 let savedCardData = null;
 let cardRevision = 0;
+const checkoutAttemptsBySlot = new Map();
 let aiAssistant = null;
 let storeZoomFactor = 1;
 function appConfigPath() {
@@ -262,14 +264,21 @@ let errorExportDialogOpen = false;
 let orderDialogOpen = false;
 let activeShopOrigin = '';
 let lastShop429 = null;
+const slotCooldown = new Map();
+state.stopRevision = 0;
 let isRunning = false;
 let isOpeningShop = false;
 let stopFlag = false;
 let runTerminal = '';
 let aiRescueUsedThisRun = false;
-let cardAutofillInProgress = false;
-let manualFillRevision = 0;
+let cardFillTask;
+// A checkout stays consumed for this slot until the app exits, even if the
+// same checkout is reopened with a new run. Run revisions scope work in flight.
+const checkoutAttempts = checkoutAttemptsBySlot.get(state.id) || new Map();
+checkoutAttemptsBySlot.set(state.id, checkoutAttempts);
 let shopDocumentRevision = 0;
+let selectionRevision = 0;
+let interactionRecovery;
 let shopNavigationLoading = false;
 let shopBoundsUpdateInProgress = false;
 let shopBoundsUpdatePending = false;
@@ -282,37 +291,147 @@ let shopBoundsRevision = 0;
   let recoveryController;
   const isolationHolds = state.isolationHolds;
   let authRevision = 0;
-  let currentRow, pocketEndpoint;
+  let currentRow, pocketEndpoint, pocketCheckoutCart;
+  let pocketPreflight, pocketEmptyProof;
+
+  async function readPocketBaseline(origin, generation) {
+    const url = origin + '/cart/';
+    await navigateShop(url, {start:true});
+    const wc = shopContents();
+    const snapshot = await require('./cart-clear').readPocketPage(wc, AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]));
+    const page = await readCartPageSnapshot([], true);
+    if (stopFlag || state.runId !== generation || wc !== shopContents() ||
+        new URL(wc.getURL()).origin !== origin || terminalPage(wc.getURL()) !== 'cart' ||
+        !snapshot || snapshot.evidence.count !== page.itemCount) {
+      throw new Error('無法確認口袋商店原分頁的購物車，尚未送出加購。');
+    }
+    if (!snapshot.evidence.identity && page.itemCount === 0 &&
+        await wc.mainFrame.executeJavaScript('(' + pocketStorageUnbound + ')()')) {
+      pocketEmptyProof = {origin, generation, wc, evidence:{...snapshot.evidence,pocketUnbound:true}};
+    }
+    return page;
+  }
+  // Only the cart page verified by this exact run can supply a reference
+  // after Pocket navigates away from its storefront localStorage origin.
+  function checkoutRef() {
+    const ref = pocketCheckoutCart;
+    if (!ref || disposed || state.runId !== ref.run || shopContents() !== ref.contents ||
+        !pocketCheckout(ref.contents.getURL()) || !state.atCheckout) return null;
+    return ref.id;
+  }
   const cartEndpoints = new Map();
   let authenticationCheck = Promise.resolve();
 
-  async function probe(origin) {
+  function rememberLimit(origin, retryAfterMs = 0) {
+    const key = merchantKey(origin);
+    slotCooldown.set(key, Math.max(slotCooldown.get(key) || 0,
+      Date.now() + storeTraffic.spread(Math.max(30000, retryAfterMs))));
+  }
+
+  const pendingProbes = new Map();
+  function probe(origin) {
+    // Coalesce simultaneous requests for the same read only. A document
+    // transition, new run, or local write always starts a fresh observation.
+    const key = JSON.stringify([origin,state.runId,shopDocumentRevision,state.clearing,
+      state.writeRevisions.get(merchantKey(origin))]);
+    if (!pendingProbes.has(key)) {
+      pendingProbes.set(key, readEvidence(origin).finally(()=>pendingProbes.delete(key)));
+    }
+    return pendingProbes.get(key);
+  }
+
+  async function readEvidence(origin) {
     // Use this slot's session, including when its visible view is on an identity provider.
     if (disposed || !state.stores.has(origin)) return null;
-    if (pocketCart.isPocketHost(new URL(origin).hostname)) return readPocketEvidence(shopContents(), pocketEndpoint);
+    if ((slotCooldown.get(merchantKey(origin)) || 0) > Date.now())
+      throw Object.assign(new Error('同站購物車回讀正在退讓，稍後再試。'), { status:429 });
+    if (pocketCart.isPocketHost(new URL(origin).hostname)) {
+      if (pocketPreflight) await pocketPreflight.promise;
+      for (let attempt = 0; attempt < 5 && !disposed && state.stores.has(origin); attempt++) {
+        if ((slotCooldown.get(merchantKey(origin)) || 0) > Date.now())
+          throw Object.assign(new Error('口袋商店購物車回讀正在退讓。'), {status:429});
+        const contents = shopContents();
+        const url = contents?.getURL();
+        const onCart = url && new URL(url).origin === origin && terminalPage(url) === 'cart';
+        // Checkout stops shopping at navigation start, before the cart
+        // document has been replaced. Never sample that outgoing document as
+        // evidence for a sibling's write lease.
+        if (!state.clearing && state.atCheckout &&
+            (!pocketCheckout(url) || contents?.isLoadingMainFrame() || !checkoutRef())) {
+          await sleep(350 + 120 * attempt);
+          continue;
+        }
+        if (!state.clearing && !contents?.isLoadingMainFrame()) {
+          // Prefer one representation across the cart-to-checkout handoff.
+          // The parked DOM can still show its last count while checkout loads.
+          const apiEvidence = await readPocketEvidence(contents, pocketEndpoint, checkoutRef).catch(() => null);
+          if (apiEvidence?.identity) return apiEvidence;
+          const proof = pocketEmptyProof;
+          if (proof && proof.origin === origin && proof.generation === state.runId && proof.wc === contents &&
+              !state.pending.length && url && new URL(url).origin === origin && !loginPage(url)) {
+            const empty = await contents.mainFrame.executeJavaScript('(() => { const v = ' + verificationScript +
+              '; return !v.isCaptcha && !v.loginWall && (' + pocketStorageUnbound + ')(); })()').catch(() => false);
+            if (empty && !state.pending.length && contents === shopContents() && contents.getURL() === url) return proof.evidence;
+          }
+        }
+        if (onCart) {
+          const evidence = (await require('./cart-clear').readPocketPage(contents, AbortSignal.timeout(2400))
+            .catch(() => null))?.evidence;
+          if (evidence?.identity || state.clearing) return evidence;
+        }
+        if (state.clearing) break;
+        await sleep(250 + 120 * attempt);
+      }
+      return null;
+    }
     const endpoint = cartEndpoints.get(origin) || new URL('/cart.js', origin).href;
-    const response = await session.fromPartition(state.partition).fetch(endpoint,
+    const storeSession = session.fromPartition(state.partition);
+    const response = await storeSession.fetch(endpoint,
       { credentials: 'include', cache: 'no-store', redirect: 'error', headers: { Accept: 'application/json' },
         signal: AbortSignal.timeout(3500) });
-    return response.ok ? cartEvidence(await response.json()) : null;
+    if (response.status === 429) {
+      const after = retryAfterFromHeaders({ 'retry-after': [response.headers.get('retry-after') || ''] });
+      rememberLimit(origin, after);
+      emitLog('商店限流（HTTP 429），本槽購物車回讀暫停。', 'warn');
+      throw Object.assign(new Error('商店限流（HTTP 429），無法核對同店購物車，已暫停本次操作。'), { status:429 });
+    }
+    if (!response.ok) return null;
+    const evidence = cartEvidence(await response.json());
+    // Until Shopify sets a cart cookie, a fresh empty /cart.js can have a
+    // different token on every GET. Keep the real identity for collision tests.
+    if (evidence?.identity && evidence.count === 0 && supportedStore(origin) &&
+        new URL(endpoint).origin === origin && /\/cart\.js$/.test(new URL(endpoint).pathname)) {
+      const cookies = await storeSession.cookies.get({ url:endpoint, name:'cart' });
+      evidence.provisionalEmpty = cookies.length === 0;
+    }
+    return evidence;
   }
 
   function pause(reason, origin) {
     if (disposed) return;
     const key = merchantKey(origin);
     const localOrigin = [...state.stores].find(site => merchantKey(site) === key);
-    isolationHolds.set(key, { origin: localOrigin || origin, reason });
-    state.blocked = reason;
-    state.phase = 'blocked';
+    const hold = isolationHolds.get(key);
+    if (!hold || hold.reason !== reason) isolationHolds.set(key, { origin: localOrigin || origin, reason });
+    if (!state.cartMerchant) state.cartMerchant = key;
+    refreshCartHold(state);
+    if (key !== state.cartMerchant && !(state.pending.length && key === merchantKey(state.origin))) return;
     if (isRunning) { stopFlag = true; controller?.abort(); }
-    emitLog(reason, 'warn'); publish();
+    if (!state.rechecking) emitLog(reason, 'warn');
+    publish();
   }
 
   async function ensureLease() {
     const generation = state.runId;
     await authenticationCheck;
     if (stopFlag || state.blocked || disposed || state.runId !== generation) throw new Error(state.blocked || '已停止');
-    if (!lease) lease = await guard.acquire(runtime, state.origin, controller.signal);
+    if (!lease) {
+      const pocket = pocketCart.isPocketHost(new URL(state.origin).hostname);
+      lease = await guard.acquire(runtime, state.origin, controller.signal, pocket ? {
+        waitForEvidenceMs: 22000,
+        onWait: id => emitLog('槽位 ' + id + ' 正在切換頁面或回讀購物車，本槽會等候並自動重新核對。', 'info')
+      } : undefined);
+    }
     else await lease.check();
     if (stopFlag || state.blocked || disposed || state.runId !== generation) throw new Error(state.blocked || '已停止');
     if (new URL(shopContents().getURL()).origin !== state.origin) throw new Error('槽位已離開本單商店，取消購物車操作。');
@@ -332,7 +451,7 @@ let shopBoundsRevision = 0;
   }
 
   async function recheck() {
-    if (isRunning || isOpeningShop || recoveryController || disposed) return false;
+    if (state.clearing || isRunning || isOpeningShop || recoveryController || disposed) return false;
     recoveryController = new AbortController();
     const { signal } = recoveryController;
     state.rechecking = true;
@@ -347,15 +466,23 @@ let shopBoundsRevision = 0;
       }
       await authenticationCheck;
       signal.throwIfAborted();
-      const holds = new Map(isolationHolds);
-      const origin = state.origin || activeShopOrigin;
+      const origin = state.pending.length ? state.origin : activeShopOrigin || state.origin;
+      const key = merchantKey(origin);
+      const holds = new Map([...isolationHolds].filter(([merchant]) => merchant === key));
       if (!holds.size || state.pending.length) {
         if (!origin) throw new Error('請先在本槽開啟原商店購物車，再重新核對。');
         if (!holds.has(merchantKey(origin))) holds.set(merchantKey(origin), { origin });
       }
       for (const [key, hold] of holds) {
         const hasPending = state.pending.length > 0 && key === merchantKey(state.origin);
+        if (supportedStore(hold.origin) && pocketCart.isPocketHost(new URL(hold.origin).hostname) &&
+            terminalPage(shopContents()?.getURL()) !== 'cart') {
+          const prepared = await require('./cart-clear').prepareCartPage(runtime, hold.origin, signal, {recovery:true});
+          if (!prepared.context) throw new Error(prepared.reason);
+        }
         const wc = shopContents(), url = wc?.getURL();
+        if (hasPending && (!url || new URL(url).origin !== state.origin || state.atCheckout || loginPage(url)))
+          throw new Error('前次送出仍待核對。請回到本槽原商店購物車，再按「唯讀重新核對」。');
         const readPending = async () => {
           if (!url || new URL(url).origin !== state.origin || state.atCheckout || loginPage(url))
             throw new Error('請在本槽開啟原商店購物車，再按「唯讀重新核對」。');
@@ -374,7 +501,7 @@ let shopBoundsRevision = 0;
         const reason = guard.pendingPeerReason(runtime, hold.origin);
         if (reason) { pause(reason, hold.origin); throw new Error(reason); }
         isolationHolds.delete(key);
-        state.blocked = [...isolationHolds.values()].map(entry => entry.reason).join(' ');
+        refreshCartHold(state);
       }
       if (state.blocked || state.pending.length) throw new Error(state.blocked || '仍有待核對的送出。');
       state.phase = state.atCheckout ? 'checkout' : loginPage(shopContents()?.getURL()) ? 'login' : 'idle';
@@ -391,6 +518,7 @@ let shopBoundsRevision = 0;
   }
 
   function protectPage(url, provisional = false, formLogin = false) {
+    const shopPay = checkoutCardRoute(url) === 'shop-pay';
     const checkout = terminalPage(url) === 'checkout';
     const login = formLogin || loginPage(url);
     if (checkout || login) {
@@ -405,10 +533,10 @@ let shopBoundsRevision = 0;
         stopFlag = true;
         controller?.abort();
         if (currentRow) {
-          currentRow.status = login ? '需要手動登入' : '已開啟結帳頁';
+          currentRow.status = login ? '需要手動登入' : shopPay ? '已進入 Shop Pay 結帳' : '已開啟結帳頁';
           emitSlots([currentRow]);
         }
-        emitLog(login ? '需要手動登入，購物流程已停止。' : '已抵達結帳頁，購物流程已停止。', 'info');
+        emitLog(login ? '需要手動登入，購物流程已停止。' : shopPay ? '已進入 Shop Pay 結帳，購物流程已停止。' : '已抵達結帳頁，購物流程已停止。', 'info');
       }
     }
     if (!provisional) {
@@ -422,32 +550,69 @@ let shopBoundsRevision = 0;
           if (disposed || epoch !== authRevision) return;
           state.count = sample?.count ?? null; publish();
           await guard.inspect(runtime, origin, evidence, { loginAudit: true });
+          const key = merchantKey(origin);
+          const hold = isolationHolds.get(key);
+          if (!hold || state.pending.length || disposed || epoch !== authRevision) return;
+          await guard.reconcile(runtime, origin, AbortSignal.timeout(10000));
+          if (!disposed && epoch === authRevision && isolationHolds.get(key) === hold) {
+            isolationHolds.delete(key);
+            refreshCartHold(state);
+            publish();
+          }
         }).catch(() => {});
       }
-      if (!checkout && !login && !isRunning && !state.blocked && ['login','checkout'].includes(state.phase)) state.phase = state.pending.length ? 'pending' : 'idle';
+      if (!checkout && !login && !isRunning && ['login','checkout'].includes(state.phase))
+        state.phase = state.blocked ? 'blocked' : state.pending.length ? 'pending' : 'idle';
     }
     publish();
   }
 
   const runtime = { state, probe, pause, stop, recheck,
     warn(message) { emitLog(message, 'warn'); },
-    deactivate() { ++manualFillRevision; setShopViewVisibility(false); zoomPopover.hide(); },
-    async confirmAction(message, detail) {
+    deactivate() { ++selectionRevision; setShopViewVisibility(false); zoomPopover.hide(); },
+    moveTo(host) {
+      ++shopBoundsRevision;
+
+      zoomPopover.setHost(host);
+      for (const view of [rootView, ...children.keys()]) {
+        if (!view || view.webContents.isDestroyed()) continue;
+        mainWindow.contentView.removeChildView(view);
+        host.contentView.addChildView(view);
+      }
+      mainWindow = host;
+      updateShopViewBounds();
+    },
+    openCartView(origin) {
+      if (disposed || isRunning || isOpeningShop || !supportedStore(origin)) return null;
+      return ensureShopWindow(origin, {focus:false}).webContents;
+    },
+    cartContext(recovery = false) {
+      const contents = shopContents();
+      if (!contents || disposed || isRunning || isOpeningShop || (!recovery && recoveryController) || loginBaseline ||
+          contents.isLoadingMainFrame() || !shopSession || contents.session !== shopSession) return null;
+      const url = contents.getURL();
+      const origin = supportedStore(url) ? new URL(url).origin : terminalPage(url) === 'checkout' ? activeShopOrigin : '';
+      if (!supportedStore(origin) || !state.stores.has(origin) || loginPage(url)) return null;
+      return { origin, session:shopSession, contents, endpoint:pocketEndpoint, revision:shopDocumentRevision };
+    },
+    cartResult(detail, count) {
+      if (count !== undefined) state.count = count;
+      emitLog('清空購物車：' + detail, count === 0 ? 'success' : 'warn');
+      publish();
+    },
+    async confirmAction(message, detail, mode = 'copy') {
       orderDialogOpen = true; setShopViewVisibility(false);
       try {
-        return await panel.executeJavaScript('window.orderPrompt.show(' + JSON.stringify(message) + ',' + JSON.stringify(detail) + ')');
+        return await panel.executeJavaScript('window.orderPrompt.show(' + JSON.stringify(message) + ',' + JSON.stringify(detail) + ',' + JSON.stringify(mode) + ')');
       } finally { orderDialogOpen = false; updateShopViewBounds(); }
     },
     ready() { if (!shopView) ensureShopWindow(''); },
     activate() {
+      ++selectionRevision;
       if (shopContents() && shopContents().getZoomFactor() !== storeZoomFactor) shopContents().setZoomFactor(storeZoomFactor);
       updateShopViewBounds(); emitBrowserToolbarState();
     },
-    async fillCard() {
-      if (!isSelected() || !state.atCheckout || isRunning || !savedCardData) return;
-      const result = await autofillSavedCardData();
-      emitLog(result.filled.length ? '已填入本機保存的卡片欄位，請自行核對。' : '本頁未找到可填入的卡片欄位。', 'info');
-    },
+    fillCard() { return requestCheckoutCardFill(true); },
     dispose() {
       if (state.busy || state.rechecking) runtimeLog.write({type:'slot-closed', slotId:state.id, runId:state.runId, phase:state.phase});
       disposed = true; stopFlag = true; recoveryController?.abort(); controller?.abort(); ++authRevision;
@@ -504,7 +669,7 @@ function getBrowserToolbarState() {
   const url = contents && !contents.isDestroyed() ? contents.getURL() : '';
   return {
     url,
-    canManuallyFillCard: state.atCheckout && terminalPage(url) === 'checkout' && pocketCart.isPocketHost(new URL(url).hostname),
+    checkoutCardRoute: checkoutCardRoute(url),
     title: contents && !contents.isDestroyed() ? contents.getTitle() : '',
     canGoBack,
     canGoForward,
@@ -534,7 +699,9 @@ function watchShopNavigation(contents) {
   contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
     if (!isMainFrame || contents !== shopContents()) return;
     ++shopDocumentRevision;
-    ++manualFillRevision;
+    // Pocket can make a same-document /cart/ update before its /cart/c/ handoff.
+    if (!pocketCheckout(_url) && !(isInPlace && terminalPage(_url) === 'cart')) pocketCheckoutCart = null;
+
     protectPage(_url, true);
     if (!isRunning && !terminalPage(_url)) runTerminal = '';
     if (isRunning) {
@@ -551,8 +718,24 @@ function watchShopNavigation(contents) {
   for (const eventName of ['did-navigate', 'did-navigate-in-page', 'did-stop-loading', 'page-title-updated']) {
     contents.on(eventName, () => {
       if (contents !== shopContents()) return;
-      if (eventName === 'did-navigate' || eventName === 'did-navigate-in-page') protectPage(contents.getURL());
+      if (eventName === 'did-navigate' || eventName === 'did-navigate-in-page') {
+        const url = contents.getURL();
+        if (!isRunning && supportedStore(url) && !loginPage(url) && terminalPage(url) !== 'checkout') {
+          const origin = new URL(url).origin;
+          if (activeShopOrigin && merchantKey(activeShopOrigin) !== merchantKey(origin)) {
+            ++authRevision;
+            loginBaseline = null;
+            authenticationCheck = Promise.resolve();
+          }
+          activeShopOrigin = origin;
+          selectCartMerchant(state, origin);
+        }
+        protectPage(url);
+      }
       if (eventName === 'did-stop-loading') shopNavigationLoading = false;
+      if (eventName === 'did-navigate' || eventName === 'did-stop-loading' || eventName === 'did-navigate-in-page') {
+        queueCheckoutAutofill();
+      }
       emitBrowserToolbarState();
     });
   }
@@ -636,6 +819,12 @@ function emitStatus(payload) {
   if (panel.isDestroyed() || disposed) return;
   if (payload.phase === 'waiting-captcha' && state.phase === 'captcha') return;
   if (payload.phase === 'waiting-captcha') state.phase = 'captcha';
+  else if (payload.phase === 'idle' && state.phase === 'captcha') {
+    // Opening a shop outside a run also enters the manual verification wait.
+    if (state.blocked) state.phase = 'blocked';
+    else if (state.pending.length) state.phase = 'pending';
+    else state.phase = stopFlag ? 'stopped' : 'idle';
+  }
   else if (payload.phase === 'waiting-manual') state.phase = 'manual';
   else if (payload.phase !== 'idle' && payload.phase !== 'rechecking' && !state.atCheckout && !state.blocked && state.phase !== 'login') state.phase = 'running';
   runtimeLog.write({type:'status', slotId:state.id, runId:state.runId, phase:payload.phase,
@@ -768,7 +957,7 @@ panel.ipc.handle('sniper:browser-info', () => ({
 panel.ipc.handle('sniper:browser-toolbar-state', () => getBrowserToolbarState());
 panel.ipc.handle('sniper:browser-go', async (_event, rawUrl) => {
   const url = validateSiteUrl(rawUrl);
-  const win = ensureShopWindow(url.origin);
+  const win = ensureShopWindow(terminalPage(url.href) === 'checkout' || loginPage(url.href) ? '' : url.origin);
   await win.loadURL(url.href);
   return { url: url.href };
 });
@@ -1074,11 +1263,18 @@ function installNavigationLayerFix(contents) {
   })()`).catch(() => {});
 }
 
-function ensureShopWindow(origin) {
+function ensureShopWindow(origin, {focus = true} = {}) {
   if (disposed) throw new Error('槽位已關閉');
-  if (origin) state.stores.add(origin);
-  if (activeShopOrigin !== origin) lastShop429 = null;
-  activeShopOrigin = origin;
+  if (origin) {
+    if (activeShopOrigin && merchantKey(activeShopOrigin) !== merchantKey(origin)) {
+      ++authRevision;
+      loginBaseline = null;
+      authenticationCheck = Promise.resolve();
+      lastShop429 = null;
+    }
+    selectCartMerchant(state, origin);
+    activeShopOrigin = origin;
+  }
 
   if (!shopWindow || shopWindow.isDestroyed()) {
     shopView = new WebContentsView({
@@ -1139,8 +1335,7 @@ function ensureShopWindow(origin) {
       shopWindow = null;
     });
   } else {
-    shopWindow.show();
-    if (!isRunning) shopWindow.focus();
+    if (focus && !isRunning) { shopWindow.show(); shopWindow.focus(); }
   }
 
   const storeSession = shopWindow.webContents.session;
@@ -1155,6 +1350,7 @@ function ensureShopWindow(origin) {
         try {
           if (new URL(details.url).origin === activeShopOrigin) {
             lastShop429 = { url: details.url, retryAfterMs: retryAfterFromHeaders(details.responseHeaders) };
+            rememberLimit(activeShopOrigin, lastShop429.retryAfterMs);
           }
         } catch (_) {}
       }
@@ -1186,24 +1382,13 @@ async function checkShopResponse(read) {
   }
 }
 
+const verificationScript = '(' + inspectStoreVerification.toString() + ')(' + visibleLoginWall.toString() + ')';
+
 async function inspectCaptchaPage(read) {
   const contents = shopContents();
   if (!contents) return { unreadable: true };
   try {
-    return await (read || (script => contents.executeJavaScript(script)))(`(() => {
-      const title = document.title || '';
-      const url = location.href;
-      const text = (document.body?.innerText || '').slice(0, 12000);
-      const haystack = (title + '\\n' + url + '\\n' + text).normalize('NFKC').toLocaleLowerCase();
-      const hasChallengeToken = Array.from(document.querySelectorAll('textarea[name="g-recaptcha-response"],textarea[name="h-captcha-response"],input[name="cf-turnstile-response"]'))
-        .some((field) => String(field.value || '').trim().length >= 20);
-      const providerFrame = Array.from(document.querySelectorAll('iframe[src]')).some((frame) => /recaptcha|hcaptcha|turnstile|challenge-platform/i.test(frame.src || ''));
-      const widget = Boolean(document.querySelector('.g-recaptcha,[data-sitekey],.h-captcha,[data-hcaptcha-widget-id],.cf-turnstile,[data-turnstile-sitekey]'));
-      const challengeText = /captcha.{0,50}(?:solve|解決|解いて|続行|continue)|(?:solve|解決).{0,50}captcha|verify.{0,40}(?:human|人間)|human.{0,30}verification|私は人間|私はロボットではありません|人間であることを確認|画像認証|驗證碼|驗證您是人類/i.test(haystack);
-      const challengeRoute = /captcha|challenge|verify-human|checkpoint/i.test(new URL(url).pathname + ' ' + new URL(url).hostname);
-      const isCaptcha = !hasChallengeToken && (challengeText || providerFrame || widget || challengeRoute);
-      return { isCaptcha, loginWall: !isCaptcha && (${visibleLoginWall.toString()})(), title, url, excerpt: isCaptcha ? text.slice(0, 180) : '' };
-    })()`);
+    return await (read || (script => contents.executeJavaScript(script)))(verificationScript);
   } catch (error) {
     if (read) throw error;
     return { unreadable: true };
@@ -1230,7 +1415,11 @@ async function waitForCaptchaToClear(read, onPause) {
     if (!captcha.isCaptcha) {
       if (announced) {
         emitLog('驗證頁已解除，接續原購物流程。', 'success');
-        emitStatus({ phase: isRunning ? 'running' : 'idle' });
+        state.phase = state.blocked ? 'blocked' :
+          isRunning && !stopFlag ? 'running' : state.pending.length ? 'pending' : 'idle';
+        // An open-shop command still completes its navigation and queue checks
+        // before advertising that the UI is available again.
+        if (!isOpeningShop) emitStatus({ phase: isRunning && !stopFlag ? 'running' : 'idle' });
       }
       return true;
     }
@@ -1386,7 +1575,7 @@ async function openMatchedProduct(url, forceReload = false) {
 async function navigateShop(url, { forceReload = false, start = false } = {}) {
   const win = ensureShopWindow(new URL(url).origin);
   const collection = isRunning && new URL(url).pathname.includes('/collections/');
-  const useDomReady = collection || (isRunning && terminalPage(url) === 'cart');
+  const useDomReady = isOpeningShop || collection || (isRunning && terminalPage(url) === 'cart');
   const contents = win.webContents;
   const read = useDomReady ? script => contents.mainFrame.executeJavaScript(script) : undefined;
   // Do not replace a queue page that is already holding this storefront's
@@ -1423,7 +1612,7 @@ async function extractProductCards() {
   return readProductFrame(shopWindow.webContents, `(${extractProductCardsFromDocument.toString()})()`);
 }
 
-async function inspectProductPage(keyword, retryCount = 0, bounded = false) {
+async function inspectProductPage(keyword, retryCount = 0, bounded = false, finalRead = false) {
   const read = script => bounded ? readProductFrame(shopContents(), script) : shopContents().executeJavaScript(script);
   requireShoppingPage();
   if (!shopWindow || shopWindow.isDestroyed()) throw new Error('商店視窗已關閉');
@@ -1639,7 +1828,7 @@ async function inspectProductPage(keyword, retryCount = 0, bounded = false) {
       })()`);
     }
   } catch (error) {
-    if (isPocketStore && retryCount < 5 && shopWindow && !shopWindow.isDestroyed()) {
+    if (isPocketStore && !finalRead && retryCount < 5 && shopWindow && !shopWindow.isDestroyed()) {
       await sleep(200 * (retryCount + 1));
       return inspectProductPage(keyword, retryCount + 1, bounded);
     }
@@ -1650,7 +1839,7 @@ async function inspectProductPage(keyword, retryCount = 0, bounded = false) {
   }
 
   if (product?.scriptError) {
-    if (isPocketStore && retryCount < 5 && shopWindow && !shopWindow.isDestroyed()) {
+    if (isPocketStore && !finalRead && retryCount < 5 && shopWindow && !shopWindow.isDestroyed()) {
       await sleep(200 * (retryCount + 1));
       return inspectProductPage(keyword, retryCount + 1, bounded);
     }
@@ -1673,7 +1862,7 @@ async function inspectProductPage(keyword, retryCount = 0, bounded = false) {
 
   const requestedId = new URL(product.url).searchParams.get('variant');
   if ((requestedId && String(product.variantId) !== requestedId) || !sameProductTitle(product.title, keyword)) {
-    if (isPocketStore && retryCount < 5 && shopWindow && !shopWindow.isDestroyed()) {
+    if (isPocketStore && !finalRead && retryCount < 5 && shopWindow && !shopWindow.isDestroyed()) {
       await sleep(200 * (retryCount + 1));
       return inspectProductPage(keyword, retryCount + 1, bounded);
     }
@@ -1700,7 +1889,7 @@ async function inspectProductPage(keyword, retryCount = 0, bounded = false) {
     throw error;
   }
   if (product.needsManualSelection) return product;
-  if (isPocketStore && (product.buttonDisabled || !product.buttonText) && !product.requiredChecks && retryCount < 5) {
+  if (isPocketStore && (product.buttonDisabled || !product.buttonText) && !product.requiredChecks && !finalRead && retryCount < 5) {
     // The Pocket product page can expose its title before the purchase controls
     // hydrate. Re-read the same document briefly instead of treating that race
     // as a permanent error or reloading the page immediately.
@@ -1711,7 +1900,7 @@ async function inspectProductPage(keyword, retryCount = 0, bounded = false) {
   // hydrating the add button, return this partial state so the caller can check
   // consent and wait for the button without reloading away the delayed DOM.
   if (!product.buttonText && product.notices.length) return product;
-  if (!product.buttonText && retryCount < 1) {
+  if (!product.buttonText && !finalRead && retryCount < 1) {
     await waitForProductButtonEnabled(1000, read);
     return inspectProductPage(keyword, retryCount + 1, bounded);
   }
@@ -1765,6 +1954,7 @@ async function verifyProductConsent(product, keyword) {
   const contents = shopContents(), generation = state.runId;
   const active = () => !stopFlag && generation === state.runId && contents === shopContents() &&
     !runTerminal && !contents.isDestroyed() && contents.getURL() === product.url;
+  const scope = interactionScope(product.url);
   const allowNative = () => shopViewVisible && isSelected();
   const result = await confirmStoreConsents(contents, {
     url:product.url, title:product.title, expected:product.notices.map(field => field.key)
@@ -1779,6 +1969,13 @@ async function verifyProductConsent(product, keyword) {
     }, active, allowNative),
     wait: waitWithStop,
     onDelay: reason => emitLog(`槽位 ${state.id}：${reason}，繼續回讀本槽商品頁。`, 'info')
+  }).catch(async error => {
+    if (!error.buttonOnly || !getAiAssistant().isEnabled()) throw error;
+    const fresh = await rereadProductControls(keyword, scope);
+    if (fresh.url !== product.url || fresh.title !== product.title ||
+        (product.variantId && fresh.variantId !== product.variantId) || fresh.needsManualSelection ||
+        fresh.buttonDisabled || !fresh.buttonText || !cartTermsConfirmed(fresh.notices, error.expected)) throw scope.manual();
+    return fresh;
   });
 }
 
@@ -1823,7 +2020,64 @@ async function addShopifyBatch(plans, generation) {
   return { ...result.data, _httpStatus: result.status, _endpoint: result.url, _responseBody: result.data };
 }
 
-async function clickAddToCart(quantity, onDispatch, { expectedTitle, expectedUrl, expectedVariant = '' }) {
+function interactionScope(url) {
+  const contents = shopContents(), run = state.runId, slotId = state.id;
+  const documentRevision = shopDocumentRevision, selection = selectionRevision;
+  const signal = controller.signal, attempt = interactionRecovery;
+  const current = () => isRunning && !disposed && !stopFlag && !runTerminal && !state.blocked &&
+    !state.pending.length && !state.atCheckout && run === state.runId && slotId === state.id &&
+    selection === selectionRevision && documentRevision === shopDocumentRevision &&
+    contents === shopContents() && !contents.isDestroyed() && contents.getURL() === url &&
+    !contents.isLoadingMainFrame() && !terminalPage(url) && !loginPage(url);
+  const manual = () => new Error('加購按鈕未能安全核對，已停止。請手動檢查本槽商品頁與購物車。');
+  async function advise(issue) {
+    const action = await attempt({issue, current, signal, assistant:getAiAssistant(),
+      inspect: () => inspectCaptchaPage(script => readProductFrame(contents, script, 1000)),
+      onAttempt: () => {
+        emitLog('商品加購控制項卡住，嘗試本輪唯一一次 AI 互動救援。', 'info');
+        emitStatus({phase:'ai-rescue'});
+      }});
+    if (action === 'captcha' && current()) {
+      await waitForCaptchaToClear();
+      // The human completed verification. Discard any AI suggestion and recheck locally.
+      if (current()) return issue === 'not-ready' ? 'reread' : 'center';
+    }
+    if (action === 'manual' && current()) {
+      await waitForCaptchaToClear(script => readProductFrame(contents, script, 1000));
+    }
+    if (!current() || action === 'manual' || action === 'captcha') throw manual();
+    return action;
+  }
+  return {current, advise, manual};
+}
+
+async function inspectProductControls(keyword, bounded) {
+  const contents = shopContents();
+  const scope = interactionScope(contents.getURL());
+  try {
+    return await inspectProductPage(keyword, 0, bounded);
+  } catch (error) {
+    if (error.code !== 'BUTTON_NOT_READY' || !getAiAssistant().isEnabled()) throw error;
+    return rereadProductControls(keyword, scope);
+  }
+}
+
+async function rereadProductControls(keyword, scope) {
+  const contents = shopContents();
+  if (await scope.advise('not-ready') !== 'reread') throw scope.manual();
+  const ready = await waitForProductButtonEnabled(1000, script => readProductFrame(contents, script, 1300));
+  if (!ready || !scope.current()) throw scope.manual();
+  const product = await inspectProductPage(keyword, 0, true, true).catch(error => {
+    if (error.code === 'BUTTON_NOT_READY') throw scope.manual();
+    throw error;
+  });
+  if (!scope.current()) throw scope.manual();
+  emitLog('互動救援已重新核對商品控制項。', 'info');
+  emitStatus({phase:'running'});
+  return product;
+}
+
+async function clickAddToCart(quantity, onDispatch, { expectedTitle, expectedUrl, expectedVariant = '', consentKeys = [] }) {
   requireShoppingPage();
   if (!shopWindow || shopWindow.isDestroyed()) throw new Error('商店視窗已關閉');
   const host = new URL(shopWindow.webContents.getURL()).hostname.toLowerCase();
@@ -1831,6 +2085,26 @@ async function clickAddToCart(quantity, onDispatch, { expectedTitle, expectedUrl
   const contents = shopWindow.webContents;
   const zoom = contents.getZoomFactor();
   const stopped = () => stopFlag || Boolean(runTerminal) || contents !== shopContents();
+  const scope = interactionScope(expectedUrl);
+  const pointAttempt = crypto.randomUUID();
+  async function dispatch(target) {
+    let rescued = false;
+    if (!target.ok && target.issue === 'not-reachable' && getAiAssistant().isEnabled()) {
+      const alignment = await scope.advise(target.issue);
+      if (!['start','end','center'].includes(alignment)) throw scope.manual();
+      const plan = {url:expectedUrl, title:expectedTitle, variant:expectedVariant, quantity, consentKeys, pointAttempt};
+      target = await readProductFrame(contents, '(' + prepareRecoveredAddPoint.toString() + ')(' +
+        [JSON.stringify(plan), JSON.stringify(alignment), zoom, !isSelected() || !browserPaneVisible,
+          prepareStoreButton.toString(), readConsentFields.toString(), '() => ' + verificationScript].join(',') + ')', 1200);
+      if (!scope.current() || !target.ok) throw scope.manual();
+      emitLog('已重新定位原加購按鈕，送出前會再次核對。', 'info');
+      emitStatus({phase:'running'});
+      rescued = true;
+    }
+    if (target.ok) await ensureLease();
+    return dispatchStoreClick(contents, target, expectedUrl, zoom,
+      () => stopped() || (rescued && (!scope.current() || !getAiAssistant().isEnabled())), onDispatch, false, pocketCart.isPocketHost(host));
+  }
   if (pocketCart.isPocketHost(host)) {
     const target = await contents.executeJavaScript(`(async () => {
       const clean = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
@@ -1892,10 +2166,12 @@ async function clickAddToCart(quantity, onDispatch, { expectedTitle, expectedUrl
       if (!quantityField && wanted !== '1') return { ok: false, reason: '商品頁沒有數量欄位，無法確認指定數量' };
       return (${pocketCart.prepareAddTarget.toString()})(findButton, validProduct,
         el => String(quantityOf(el)?.value ?? '1') === wanted,
-        (el, guard) => (${prepareStoreButton.toString()})(el, ${zoom}, false, ${!isSelected() || !browserPaneVisible}, guard));
+        (el, guard) => {
+          el.__sniperAddAttempt = ${JSON.stringify(pointAttempt)};
+          return (${prepareStoreButton.toString()})(el, ${zoom}, false, ${!isSelected() || !browserPaneVisible}, guard);
+        });
     })()`);
-    if (target.ok) await ensureLease();
-    return dispatchStoreClick(contents, target, expectedUrl, zoom, stopped, onDispatch);
+    return dispatch(target);
   }
   const target = await shopWindow.webContents.executeJavaScript(`(async () => {
     try {
@@ -2016,13 +2292,13 @@ async function clickAddToCart(quantity, onDispatch, { expectedTitle, expectedUrl
     const variantId = form?.querySelector('[name="id"]')?.value || '';
     if (!(${sameProductTitle.toString()})(heading?.textContent, ${JSON.stringify(expectedTitle)})) return { ok: false, reason: '商品標題已改變，沒有送出商品' };
     if (${JSON.stringify(expectedVariant)} && String(variantId) !== ${JSON.stringify(expectedVariant)}) return { ok: false, reason: '商品款式已改變，沒有送出商品' };
+    button.__sniperAddAttempt = ${JSON.stringify(pointAttempt)};
     return await (${buttonPreparation()})(button, ${zoom});
     } catch (error) {
       return { ok: false, reason: '商品頁操作錯誤：' + (error?.message || String(error)) };
     }
   })()`);
-  if (target.ok) await ensureLease();
-  return dispatchStoreClick(contents, target, expectedUrl, zoom, stopped, onDispatch);
+  return dispatch(target);
 }
 
 async function submitPocketItem(plan, generation) {
@@ -2032,9 +2308,9 @@ async function submitPocketItem(plan, generation) {
   const before = await feedback();
   const monitor = await pocketCart.observeAddNetwork(contents, plan);
   try {
-    const result = await clickAddToCart(plan.quantity, () => markDispatched(generation, [plan]), { expectedTitle: plan.title, expectedUrl: plan.productUrl });
+    const result = await clickAddToCart(plan.quantity, () => markDispatched(generation, [plan]), { expectedTitle: plan.title, expectedUrl: plan.productUrl, consentKeys: plan.consentKeys });
     if (!result.ok) throw new Error(result.reason);
-    emitLog(`已原生點擊「${plan.title}」×${plan.quantity}，等待口袋商店回應。`, 'info');
+    emitLog(`已點選本槽加購按鈕「${plan.title}」×${plan.quantity}，等待口袋商店回應。`, 'info');
     const deadline = Date.now() + 6000;
     let apiConfirmedAt = 0;
     do {
@@ -2048,11 +2324,17 @@ async function submitPocketItem(plan, generation) {
       const after = await feedback().catch(() => null);
       if (!after) continue;
       const signal = pocketCart.newFeedback(before, after);
-      if (signal) return { signal: [monitor.outcome.signal, signal].filter(Boolean).join('；') };
+      // A search/product page can render its existing cart badge only after
+      // hydration. A badge alone must not cut short the current native write.
+      if (signal && !signal.startsWith('商店購物車數量') && monitor.outcome.signal)
+        return { signal: [monitor.outcome.signal, signal].join('；') };
+      if (signal && !signal.startsWith('商店購物車數量') && !apiConfirmedAt) apiConfirmedAt = Date.now();
       // Let the site's mutation handler persist the cart before navigation.
       if (monitor.outcome.signal) {
         if (!apiConfirmedAt) apiConfirmedAt = Date.now();
         if (Date.now() - apiConfirmedAt >= 350) return monitor.outcome;
+      } else if (apiConfirmedAt && Date.now() - apiConfirmedAt >= 900) {
+        return {signal:'商店顯示「カートに追加しました」'};
       }
     } while (await waitWithStop(120) && Date.now() < deadline);
     return monitor.outcome;
@@ -2239,7 +2521,7 @@ async function readCartSnapshotWithRetry(expectedItems = []) {
       if (!isRetryableAvailabilityError(error)) throw error;
       retryAttempt += 1;
       if (Number(error.status) === 429) rateLimitAttempt += 1;
-      const delayMs = retryDelayMs(error, retryAttempt, rateLimitAttempt);
+      const delayMs = storeTraffic.spread(retryDelayMs(error, retryAttempt, rateLimitAttempt));
       emitLog(`購物車暫時無法核對${Number(error.status) === 429 ? '（HTTP 429 限流）' : ''}；${Math.ceil(delayMs / 1000)} 秒後重試。按「停止」可取消。`, 'warn');
       if (!await waitWithStop(delayMs)) break;
     }
@@ -2399,7 +2681,7 @@ async function verifyCartItems(expectedItems) {
       if (!matchesExpected(rendered).length) return rendered;
     }
     if (Date.now() >= deadline) break;
-    await sleep(Math.min(verificationPollDelayMs(++pollAttempt), Math.max(0, deadline - Date.now())));
+    await sleep(Math.min(storeTraffic.spread(Math.max(storeTraffic.settings.gap, verificationPollDelayMs(++pollAttempt))), Math.max(0, deadline - Date.now())));
   } while (Date.now() < deadline);
   if (missing.length) {
     const expectedSummary = missing.map((item) => `${item.keyword || item.title}（購物車需至少有 ${requiredCartQuantity(item)} 件）`).join('、');
@@ -2452,84 +2734,108 @@ async function finishVerifiedCart(hasTarget, slots, slot) {
   if (!stopFlag) throw new Error('尚未確認抵達結帳頁，請查看商店是否要求登入或人工確認。');
 }
 
-async function autofillSavedCardData() {
-  if (!savedCardData || !shopWindow || shopWindow.isDestroyed()) return { saved: false, filled: [] };
-  let checkoutUrl;
-  try { checkoutUrl = new URL(shopWindow.webContents.getURL()); } catch (_) { return { saved: true, filled: [] }; }
-  if (!/checkout|checkouts/i.test(checkoutUrl.pathname) || !pocketCart.isPocketHost(checkoutUrl.hostname)) {
-    return { saved: true, filled: [] };
-  }
-  if (cardAutofillInProgress) return { saved: true, filled: [] };
-  // Do not treat a previous attempt as proof that the current checkout fields
-  // still contain the data. Shopify can replace its PCI frames without changing
-  // the top-level URL.
-  cardAutofillInProgress = true;
+function queueCheckoutAutofill() {
+  if (!cardFillTask && state.atCheckout) void requestCheckoutCardFill(false);
+}
 
+function requestCheckoutCardFill(manual) {
+  const unavailable = reason => Promise.resolve({filled:0, preserved:0, reason});
+  const contents = shopContents();
+  const checkoutUrl = contents?.getURL();
+  const route = checkoutCardRoute(checkoutUrl);
+  if (route === 'shop-pay') return unavailable('已進入 Shop Pay，請在商店頁操作。');
+  if (route !== 'native') return unavailable('目前槽位未開啟商店原生結帳頁。');
+  if (disposed || isRunning || !state.atCheckout || state.phase !== 'checkout' || contents.isLoadingMainFrame())
+    return unavailable('結帳頁尚未就緒，請稍後再試。');
+  if (!savedCardData) return unavailable('尚未儲存付款卡片。');
+  const identity = nativeCheckoutIdentity(checkoutUrl);
+  if (!identity) return unavailable('無法確認目前槽位的結帳頁。');
+
+  const runId = state.runId;
+  const documentRevision = shopDocumentRevision;
+  if (cardFillTask) {
+    return cardFillTask.identity === identity && cardFillTask.documentRevision === documentRevision
+      ? cardFillTask.promise : unavailable('前一次填入仍在結束，請稍後再試。');
+  }
+  const previous = checkoutAttempts.get(identity);
+  if (!manual && previous) return unavailable('此結帳頁已執行自動填入。');
+  // A manual retry can fill still-empty fields. Navigation and render events
+  // cannot repeatedly start automatic jobs on the same checkout identity.
+  checkoutAttempts.set(identity, runId);
+  const stopRevision = state.stopRevision;
+  const requestedCard = cardRevision;
+  const stillRequested = () => !disposed && !isRunning && state.atCheckout && state.phase === 'checkout' &&
+    runId === state.runId && stopRevision === state.stopRevision && requestedCard === cardRevision &&
+    documentRevision === shopDocumentRevision && shopContents() === contents &&
+    !contents.isDestroyed() && contents.getURL() === checkoutUrl;
+
+  const promise = autofillSavedCardData(contents, checkoutUrl, stillRequested, manual).then(result => {
+    if (!stillRequested()) return unavailable('槽位、結帳頁或卡片設定已變更，已停止填入。');
+    const reason = result.filled || result.preserved ? '' :
+      '信用卡欄位尚未就緒，或付款區目前被提示窗遮住。請確認付款區後再試。';
+    const caption = manual ? '手動填入' : '自動填入';
+    emitLog(reason || '已' + caption + '本機保存的卡片欄位（' + result.filled + '/3）' +
+      (result.preserved ? '，保留原有欄位 ' + result.preserved + ' 個' : '') + '，請自行核對。', 'info');
+    return {...result, reason};
+  }).catch(() => unavailable('未能確認卡片欄位，請手動核對。')).finally(() => {
+    cardFillTask = undefined;
+    if (contents !== shopContents() || documentRevision !== shopDocumentRevision) queueCheckoutAutofill();
+  });
+  cardFillTask = {identity, documentRevision, promise};
+  return promise;
+}
+
+async function autofillSavedCardData(contents, checkoutUrl, stillRequested, manual) {
   const values = {
     number: savedCardData.number,
-    expiry: savedCardData.expiry.replace(/\/(\d{4})$/, (_match, year) => `/${year.slice(-2)}`),
+    expiry: savedCardData.expiry.replace(/\/(\d{4})$/, (_match, year) => '/' + year.slice(-2)),
     cardholder: savedCardData.cardholder
   };
-  const filled = new Set();
-  const revision = manualFillRevision;
-  const contents = shopContents();
-  const stillRequested = () => !disposed && !isRunning && isSelected() && state.atCheckout &&
-    revision === manualFillRevision && shopContents() === contents && contents.getURL() === checkoutUrl.href;
-  try {
-    const deadline = Date.now() + 15000;
-    while (stillRequested() && Date.now() < deadline && filled.size < 3) {
-      const frames = shopWindow.webContents.mainFrame?.framesInSubtree || [];
-      for (const frame of frames) {
-        if (!stillRequested()) break;
-        if (frame.isDestroyed()) continue;
-        let frameUrl;
-        try { frameUrl = new URL(frame.url); } catch (_) { continue; }
-        if (frameUrl.hostname !== 'checkout.pci.shopifyinc.com') continue;
-        let kind = '';
-        if (/\/number-ltr\.html$/i.test(frameUrl.pathname)) kind = 'number';
-        else if (/\/expiry-ltr\.html$/i.test(frameUrl.pathname)) kind = 'expiry';
-        else if (/\/name-ltr\.html$/i.test(frameUrl.pathname)) kind = 'cardholder';
-        if (!kind || filled.has(kind)) continue;
-        try {
-          const expectedFrameUrl = frameUrl.href;
-          const expectedPath = frameUrl.pathname;
-          const result = await frame.executeJavaScript(`(() => {
-            const expectedUrl = ${JSON.stringify(expectedFrameUrl)};
-            const expectedPath = ${JSON.stringify(expectedPath)};
-            // A stale frame reference must never receive a different field's value.
-            if (location.href !== expectedUrl || location.pathname !== expectedPath) return { ok: false, reason: 'frame-changed' };
-            const kind = ${JSON.stringify(kind)};
-            const selectors = {
-              number: ['input[autocomplete="cc-number" i]'],
-              expiry: ['input[autocomplete="cc-exp" i]'],
-              cardholder: ['input[autocomplete="cc-name" i]']
-            }[kind] || [];
-            const inputs = Array.from(document.querySelectorAll('input'));
-            const explicitInput = selectors.map((selector) => document.querySelector(selector)).find(Boolean);
-            const typedInputs = inputs.filter((candidate) => ['text', 'tel'].includes((candidate.type || '').toLowerCase()));
-            // Shopify PCI frames normally contain exactly one field. Only use a
-            // positional fallback when the frame is unambiguous.
-            const input = explicitInput || (inputs.length === 1 ? inputs[0] : typedInputs.length === 1 ? typedInputs[0] : null);
-            if (!input || input.disabled || input.readOnly) return { ok: false, reason: 'field-not-ready', actualUrl: location.href };
-            const value = ${JSON.stringify(values[kind])};
-            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-            setter ? setter.call(input, value) : input.value = value;
-            input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
-            input.dispatchEvent(new Event('change', { bubbles: true }));
-            return { ok: input.value === value, actualUrl: location.href, actualPath: location.pathname, autocomplete: input.autocomplete, name: input.name, valueMatches: input.value === value };
-          })()`);
-          // Confirm both the intended PCI frame and the value; never infer success
-          // merely because JavaScript ran without throwing.
-          if (result?.ok && result.actualPath === frameUrl.pathname && result.actualUrl === expectedFrameUrl && result.valueMatches) filled.add(kind);
-        } catch (_) {}
-      }
-      if (filled.size < 3) await sleep(250);
-    }
-    const result = { saved: true, filled: Array.from(filled) };
-    return result;
-  } finally {
-    cardAutofillInProgress = false;
+  const start = Date.now();
+  const deadline = start + 7200;
+  const verifyAfter = start + (manual ? 750 : 3200);
+  const writes = new Map();
+  let previous = new Map(), latest = new Map();
+  async function evaluate(frame, fn, args) {
+    const limit = Math.min(deadline, Date.now() + 700);
+    if (!stillRequested() || limit <= Date.now()) return null;
+    let timer;
+    try {
+      return await Promise.race([
+        frame.executeJavaScript('(' + fn + ')(...' + JSON.stringify(args) + ')').catch(() => null),
+        new Promise(resolve => { timer = setTimeout(resolve, limit - Date.now(), null); })
+      ]);
+    } finally { clearTimeout(timer); }
   }
+  while (stillRequested() && Date.now() < deadline - 200) {
+    previous = latest;
+    latest = new Map();
+    const root = contents.mainFrame;
+    const visibleFrames = await evaluate(root, checkoutCardVisibility, [checkoutUrl]);
+    if (Array.isArray(visibleFrames)) {
+      const frames = root.framesInSubtree.filter(frame => frame !== root && !frame.isDestroyed());
+      for (const [kind, value] of Object.entries(values)) {
+        if (!stillRequested() || Date.now() >= deadline) break;
+        const candidates = frames.filter(frame => pciCardField(frame.url) === kind && visibleFrames.includes(frame.url));
+        if (candidates.length > 1) continue;
+        const frame = candidates[0] || root;
+        const frameUrl = frame.url;
+        const pci = frame !== root;
+        if (pci ? pciCardField(frameUrl) !== kind : frameUrl !== checkoutUrl) continue;
+        const fieldDeadline = Math.min(deadline, Date.now() + 700);
+        const canWrite = (writes.get(kind) || 0) < 3 && Date.now() < deadline - 700;
+        const status = await evaluate(frame, applyCheckoutCardField, [frameUrl, kind, value, pci, fieldDeadline, canWrite]);
+        if (status === 'dispatched') writes.set(kind, (writes.get(kind) || 0) + 1);
+        if (status === 'matching' || status === 'preserved') latest.set(kind, status);
+      }
+    }
+    if (Date.now() >= verifyAfter && latest.size === 3 &&
+        [...latest].every(([kind, value]) => previous.get(kind) === value)) break;
+    if (stillRequested() && Date.now() < deadline) await sleep(Math.min(350, deadline - Date.now()));
+  }
+  // The event callback is not evidence. Count only fields whose current
+  // contents survived two separate reads after any DOM or iframe replacement.
+  return confirmedCheckoutCardFields(previous, latest, writes);
 }
 
 async function openStoreSearchForm() {
@@ -2870,6 +3176,7 @@ function ensureMainWindowUrl(raw) {
 }
 
 panel.ipc.on('sniper:open-shop', async (_event, rawUrl) => {
+  if (state.clearing) return;
   if (isRunning || isOpeningShop || recoveryController) {
     emitLog('目前正在執行商店操作，請等這一步完成後再切換頁面。', 'warn');
     return;
@@ -2882,15 +3189,18 @@ panel.ipc.on('sniper:open-shop', async (_event, rawUrl) => {
     setBrowserPaneVisible(true);
     emitLog('正在開啟商店視窗；若需要會員登入，請在此視窗登入。登入狀態會保存在本程式的商店視窗。', 'info');
     await navigateShop(url.toString());
+    isOpeningShop = false;
     emitLog('商店頁已開啟。登入完成後即可回到控制台啟動加購。', 'success');
   } catch (err) {
     emitLog(err.message, err.status === 429 ? 'warn' : 'error');
   } finally {
     isOpeningShop = false;
+    if (!['login','checkout','blocked'].includes(state.phase)) emitStatus({ phase: 'idle' });
   }
 });
 
 function stop() {
+  state.stopRevision++;
   if (recoveryController) {
     recoveryController.abort();
     emitLog('已取消唯讀核對與本次啟動。', 'warn');
@@ -2907,7 +3217,10 @@ function stop() {
 panel.ipc.on('sniper:stop', stop);
 
 panel.ipc.on('sniper:start', async (_event, cfg) => {
+  const requestedRevision = state.stopRevision;
+  if (cfg?.stopRevision != null && cfg.stopRevision !== requestedRevision) return;
   if (cfg?.batchTicket != null && !batchAllowed(cfg.batchTicket)) return;
+  if (state.clearing) { emitLog('正在核對清車，請稍後啟動。', 'warn'); return; }
   if (isRunning || recoveryController || disposed) return;
   if (loginPage(shopContents()?.getURL()) || (state.phase === 'login' && !state.blocked && !state.pending.length)) { emitLog('已停在登入頁，請先完成本槽人工登入。', 'warn'); return; }
   if (isOpeningShop) {
@@ -2947,6 +3260,8 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
   if (terminalPage(inputUrl.href) || loginPage(inputUrl.href) || (fromCheckout && !shareableUrl(inputUrl.href))) {
     emitLog('請輸入商品、系列頁或商店首頁網址後啟動。', 'warn'); return;
   }
+  if (!state.pending.length && activeShopOrigin && merchantKey(activeShopOrigin) !== merchantKey(inputUrl.origin))
+    ensureShopWindow(inputUrl.origin, {focus:false});
   if (state.blocked || state.pending.length) {
     const hadPending = state.pending.length > 0;
     emitLog('啟動前先唯讀核對同店各槽購物車。');
@@ -2955,7 +3270,7 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
       emitLog('前次送出已核對，這次按鍵只完成核對。如要另跑一單，請再按啟動。', 'success');
       return;
     }
-    if (disposed || isRunning || isOpeningShop || state.blocked || state.pending.length ||
+    if (requestedRevision !== state.stopRevision || state.clearing || disposed || isRunning || isOpeningShop || state.blocked || state.pending.length ||
         loginPage(shopContents()?.getURL()) || ['login', 'captcha', 'manual'].includes(state.phase) ||
         (cfg.batchTicket != null && !batchAllowed(cfg.batchTicket))) return;
   }
@@ -2963,8 +3278,14 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
   const pocketStore = pocketCart.isPocketHost(inputUrl.hostname);
   const repeatedLines = submittedItems.length - items.length;
   state.origin = origin;
-  state.stores.add(origin);
+  selectCartMerchant(state, origin);
   state.runId++;
+  pocketEmptyProof = undefined;
+  if (pocketStore) {
+    let finish;
+    const promise = new Promise(resolve => { finish = resolve; });
+    pocketPreflight = {promise,finish};
+  }
   Object.assign(state, { busy: true, phase: 'running', matched: 0, ai: 0, count: null, total: items.length });
   const generation = state.runId;
   controller = new AbortController();
@@ -2972,6 +3293,7 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
     targetCount:items.length, quantity});
   activeShopOrigin = origin;
   aiRescueUsedThisRun = false;
+  interactionRecovery = createInteractionRecovery();
   runTerminal = '';
   isRunning = true;
   stopFlag = false;
@@ -2996,17 +3318,44 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
     emitLog(`已合併 ${repeatedLines} 行重複關鍵字；同一商品會按重複行數累計數量，並遵守商店單筆上限。`, 'info');
   }
 
+  let releaseTraffic;
   try {
-    if (fromCheckout) {
-      ++manualFillRevision;
-      await navigateShop(inputUrl.href, { start: true, forceReload: true });
-    }
     if (!await waitForScheduledStart(scheduledAt)) {
       const error = new Error('已手動停止，沒有送出商品。');
       error.code = 'MANUAL_STOP';
       throw error;
     }
     emitStatus({ phase: 'running', remainingTarget, totalTarget: items.length, completedSlots });
+    const key = merchantKey(origin);
+    const cooldown = (slotCooldown.get(key) || 0) - Date.now();
+    if (cooldown > 0) {
+      emitLog('本槽仍在限流退讓，約 ' + Math.ceil(cooldown / 1000) + ' 秒後再試。', 'warn');
+      if (!await waitWithStop(cooldown)) return;
+    }
+    const enterTraffic = () => storeTraffic.enter(key, controller.signal,
+      () => emitLog('等待同站流量空位（上限 ' + storeTraffic.settings.limit + ' 槽）。', 'info'));
+    releaseTraffic = await enterTraffic();
+    let pocketBaseline;
+    if (pocketStore) {
+      try {
+        pocketBaseline = await readPocketBaseline(origin, generation);
+        emitLog('已從本槽原分頁核對口袋商店購物車 ' + pocketBaseline.itemCount + ' 件。', 'info');
+      } finally {
+        pocketPreflight?.finish();
+        pocketPreflight = undefined;
+        releaseTraffic();
+        releaseTraffic = undefined;
+      }
+      // Return the loading permit before requesting a shopping permit so
+      // siblings already queued can obtain their own cart samples first.
+      releaseTraffic = await enterTraffic();
+      runTerminal = '';
+    }
+    controller.signal.throwIfAborted();
+    if (fromCheckout) {
+
+      await navigateShop(inputUrl.href, { start: true, forceReload: true });
+    }
     const storeWindow = ensureShopWindow(origin);
     storeWindow.show();
     storeWindow.focus();
@@ -3021,7 +3370,7 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
     // Use its product form as the sole write, including the theme's fields and handlers.
     let batchMode = !pocketStore && !isNaganoMarketHost(inputUrl.hostname) && await supportsShopifyBatchCart();
     if (batchMode) emitLog('已辨識 Shopify 商店：先核對所有目標款式，再以單一批次加入購物車。', 'info');
-    const initialCart = await readStartingCart(inputUrl, generation > 1 || fromCheckout || state.id !== 'A');
+    const initialCart = pocketBaseline || await readStartingCart(inputUrl, generation > 1 || fromCheckout || state.id !== 'A');
     state.count = initialCart.itemCount; publish();
     if (batchMode && initialCart.mode !== 'ajax') {
       batchMode = false;
@@ -3072,7 +3421,7 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
           }
           refreshBeforeNextAttempt = false;
           emitLog(`已開啟商品頁，正在核對標題、款式與加購按鈕：「${keyword}」。`, 'info');
-          product = await inspectProductPage(keyword, 0, collectionHit);
+          product = await inspectProductControls(keyword, collectionHit);
           if (product.needsManualSelection) {
             slot.currentItem = product.title || keyword;
             slot.status = '等待手動選款';
@@ -3082,7 +3431,7 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
               if (stopFlag) break;
               throw new Error('商店視窗已關閉，無法確認商品款式。');
             }
-            product = await inspectProductPage(keyword, 0, collectionHit);
+            product = await inspectProductControls(keyword, collectionHit);
           }
           if (product.notices.length) product = await verifyProductConsent(product, keyword);
           break;
@@ -3123,7 +3472,7 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
           retryAttempt += 1;
           const rateLimited = err.status === 429;
           if (rateLimited) rateLimitAttempt += 1;
-          const delayMs = retryDelayMs(err, retryAttempt, rateLimitAttempt);
+          const delayMs = storeTraffic.spread(retryDelayMs(err, retryAttempt, rateLimitAttempt));
           const reason = rateLimited ? '商店限流，進入冷卻' : err.code === 'RELEASE_NOT_STARTED' ? '商品尚未開賣，等待開放購買' : err.code === 'TARGET_NOT_FOUND' ? '頁面尚未出現目標商品' : err.code === 'TITLE_NOT_READY' ? `商品頁標題仍未吻合（${String(err.message || '').slice(0, 180)}）` : err.code === 'BUTTON_NOT_READY' ? '加購按鈕尚未可用' : err.code === 'PAGE_NOT_READY' || err.code === 'PAGE_SCRIPT_ERROR' ? '商品頁仍在載入' : '商店連線暫時中斷';
           slot.status = rateLimited ? '限流退避' : '等待可購買';
           emitSlots(slots);
@@ -3162,7 +3511,7 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
       }
       processedProducts.add(productKey);
       state.matched++; publish();
-      const targetPlan = { title: product.title, keyword, variantId: String(product.variantId || ''), quantity: addQuantity, baselineQuantity, productUrl: product.url };
+      const targetPlan = { title: product.title, keyword, variantId: String(product.variantId || ''), quantity: addQuantity, baselineQuantity, productUrl: product.url, consentKeys:product.notices.map(field=>field.key) };
       if (baselineQuantity > 0) {
         if (batchMode) {
           if (!product.variantId) throw new Error(`「${product.title}」購物車已有同名品項，但頁面款式編號無法確認；請先手動核對款式。`);
@@ -3212,7 +3561,7 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
       catch (error) { throw new Error(`讀取加購前頁面狀態失敗：${String(error?.message || error).slice(0, 260)}`); }
       lastShop429 = null;
       let addResult;
-      try { addResult = await clickAddToCart(addQuantity, () => markDispatched(generation, [targetPlan]), { expectedTitle: product.title, expectedUrl: product.url, expectedVariant: product.variantId }); }
+      try { addResult = await clickAddToCart(addQuantity, () => markDispatched(generation, [targetPlan]), { expectedTitle: product.title, expectedUrl: product.url, expectedVariant: product.variantId, consentKeys:targetPlan.consentKeys }); }
       catch (error) { throw new Error(`執行商品頁加購按鈕失敗：${String(error?.message || error).slice(0, 260)}`); }
       if (!addResult.ok) throw new Error(`${addResult.reason}${addResult.available ? `（可選：${addResult.available.join(', ')}）` : ''}`);
       emitLog(`已送出「${product.title}」${addQuantity} 件（${addResult.submitMode}），等待頁面確認，不開啟購物車。`, 'info');
@@ -3251,7 +3600,7 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
     }
 
     if (stopFlag && !['login','checkout'].includes(state.phase)) {
-      slot.status = '手動停止';
+      slot.status = state.blocked ? '購物車隔離待核對' : '手動停止';
       emitSlots(slots);
     }
 
@@ -3308,6 +3657,10 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
       slot.status = cart.itemCount ? '購物車已核對' : '沒有可結帳商品';
       emitSlots(slots);
       await verified(cart);
+      const contents = shopContents();
+      const id = await contents.mainFrame.executeJavaScript('(' + currentCartReference.toString() + ')()').catch(() => null);
+      if (stopFlag || generation !== state.runId || contents !== shopContents() || contents.getURL() !== landed.href) return;
+      if (id) pocketCheckoutCart = { run:generation, contents, id };
       await finishVerifiedCart((existing.length > 0 || pocketSubmissions.length > 0) && cart.itemCount > 0, slots, slot);
       return;
     }
@@ -3337,6 +3690,11 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
       emitLog(err.message, 'info');
       return;
     }
+    if (state.blocked) {
+      slot.status = '購物車隔離待核對';
+      emitSlots(slots);
+      return;
+    }
     const manuallyStopped = stopFlag || err.code === 'MANUAL_STOP';
     if (!manuallyStopped) state.phase = 'error';
     slot.status = manuallyStopped ? '手動停止' : err.code === 'LIMIT_REACHED' ? '已達商店上限' : err.status === 429 ? '限流停止' : err.code === 'SOLD_OUT' ? '商品不可購買' : '失敗';
@@ -3358,15 +3716,21 @@ panel.ipc.on('sniper:start', async (_event, cfg) => {
     }
   } finally {
     if (lease) {
-      try { if (!disposed) await lease.check(); } catch (error) { if (!stopFlag) emitLog(error.message, 'warn'); }
+      try { if (!disposed && !stopFlag) await lease.check(); } catch (error) { if (!stopFlag) emitLog(error.message, 'warn'); }
       lease.release(); lease = null;
     }
+    releaseTraffic?.();
+    pocketPreflight?.finish();
+    pocketPreflight = undefined;
     if (state.blocked) state.phase = 'blocked';
+    else if (state.atCheckout && terminalPage(shopContents()?.getURL()) === 'checkout' && state.phase !== 'login') state.phase = 'checkout';
     else if (state.pending.length && !['login','checkout'].includes(state.phase)) state.phase = 'pending';
     else if (stopFlag && !['login','checkout'].includes(state.phase)) state.phase = 'stopped';
     else if (state.phase === 'running') state.phase = 'idle';
     state.busy = false;
     isRunning = false;
+    queueCheckoutAutofill();
+    emitBrowserToolbarState();
     emitStatus({
       phase: 'idle',
       remainingTarget,

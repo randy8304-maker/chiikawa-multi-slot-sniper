@@ -13,7 +13,7 @@ test('runtime journal preserves concurrent slot events, complete errors and reda
   t.after(() => fs.rmSync(directory, {recursive:true, force:true}));
   const logger = createRuntimeLog(directory);
   const reason = '商品確認'.repeat(150) + '，按鈕仍未啟用';
-  for (const slotId of ['A','B','C']) {
+  for (const slotId of ['A','B','C','D','E']) {
     logger.write({type:'status', slotId, runId:2, phase:'waiting-captcha'});
     logger.write({type:'log', slotId, runId:2, level:'error', message:reason +
       ' https://user:private@shop.test/checkouts/secret-cart?token=private person@example.org sk-abcdefghijklmnop'});
@@ -24,12 +24,13 @@ test('runtime journal preserves concurrent slot events, complete errors and reda
   const data = fs.readFileSync(path.join(directory, file), 'utf8');
   assert.doesNotMatch(data, /private|secret-cart|person@example|sk-abcdefghijklmnop/);
   const rows = data.trimEnd().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(rows.map(r=>r.slotId), ['A','A','B','B','C','C']);
+  assert.deepEqual(rows.map(r=>r.slotId), ['A','A','B','B','C','C','D','D','E','E']);
+  for (const id of ['D','E']) assert.equal((await logger.recentSlotLog(id)).count, 2);
   assert.ok(rows.every(r=>r.runId===2 && /^\d\d:\d\d:\d\d\.\d{3}$/.test(r.localTime)));
   assert.ok(rows.filter(r=>r.level==='error').every(r=>r.message.includes(reason)));
 });
 
-test('Electron single window isolates three panels, storefront sessions, visible checkout fields, terminal stop and redacted exports', { timeout: 45000 }, async t => {
+test('Electron isolates five panels, storefront sessions, visible checkout fields, terminal stop and redacted exports', { timeout: 65000 }, async t => {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'shopping-slots-ui-'));
   const env = { ...process.env, HARRISON_TEST_USER_DATA: profile };
   delete env.ELECTRON_RUN_AS_NODE;
@@ -111,6 +112,10 @@ test('Electron single window isolates three panels, storefront sessions, visible
     if (/^\/cart\/?$/.test(req.url)) cartPages++;
     if (req.method === 'POST') cartWrites++;
     if (req.url === '/submit-fixture') checkoutSubmissions++;
+    if (req.url === '/verification-fixture') {
+      res.end('<body>人間であることを確認</body><script>setTimeout(()=>document.body.textContent="Ready",800)</script>');
+      return;
+    }
     if (req.url.startsWith('/checkout/')) {
       res.end(`<body style="background:#0a9240"><form action="/submit-fixture" method="post">
         <input id="contact" value="Visible field"><button type="submit">Pay</button></form>
@@ -218,6 +223,101 @@ test('Electron single window isolates three panels, storefront sessions, visible
   await command('A','add'); await waitPanel('B'); await checkTimer('B',schedule);
   await checkCard('B',firstCard);
   await command('B','add'); await waitPanel('C'); await checkTimer('C',schedule);
+  await t.test('D/E inherit settings, keep storefronts on detach and dock, and route stop shortcuts', async () => {
+    await command('C','add'); await waitPanel('D');
+    await command('D','add'); await waitPanel('E');
+    await command('E','add');
+    assert.equal(await inPanel('E','document.querySelector("[data-order=add]").disabled'),true);
+    for (const id of ['D','E']) {
+      await checkTimer(id,schedule);
+      await checkCard(id,firstCard);
+      await inPanel(id,'orderDraft.apply({siteUrl:"https://example.invalid/",items:"Test",targetQty:"1"})');
+    }
+    const previousDrafts = await Promise.all(['A','B','C'].map(id=>inPanel(id,'window.orderDraft.read()')));
+    for (const id of ['A','B','C']) await inPanel(id,'document.getElementById("siteUrl").value="https://example.invalid/"');
+    await Promise.all([command('E','clearAll'),respond('E','confirm')]);
+    const hosts = () => app.evaluate(({BaseWindow,session}) => BaseWindow.getAllWindows().map(w => ({
+      id:w.id, children:w.contentView.children.filter(v => v.webContents?.session === session.fromPartition('persist:chiikawa-storefront-slot-5'))
+        .map(v=>v.webContents.id)
+    })));
+    const before = await hosts();
+    const point = {id:'E',runId:0,clientX:400,clientY:500};
+    await command('E','drop',{...point,id:'A'});
+    await command('E','drop',{...point,runId:8});
+    assert.deepEqual(await hosts(),before);
+    const previewBeforeRelease = await app.evaluate(async ({webContents,BaseWindow}) => {
+      const panel = webContents.getAllWebContents().find(p=>p.isFocused() && p.getURL().endsWith('/index.html'));
+      let preview;
+      const {x,y} = await panel.executeJavaScript("document.querySelector('[data-order=select][data-slot=E]').getBoundingClientRect().toJSON()");
+      for (const [type, dy] of [['mouseMove',0],['mouseDown',0],['mouseMove',12],['mouseMove',90],['mouseUp',90]]) {
+        panel.sendInputEvent({type, button:'left', x:Math.round(x)+12, y:Math.round(y)+10+dy, clickCount:1,
+          modifiers:type==='mouseDown'||type==='mouseMove'&&dy ? ['leftButtonDown'] : []});
+        await new Promise(r=>setTimeout(r,35));
+        if (type === 'mouseMove' && dy === 90) {
+          preview = BaseWindow.getAllWindows().find(w=>w.getTitle()==='槽位 E')?.id;
+        }
+      }
+      return preview;
+    });
+    assert.ok(previewBeforeRelease);
+    await states(rows=>rows[4].detached);
+    assert.equal(await inPanel('E','document.body.classList.contains("slot-detached")'),true);
+    assert.equal(await inPanel('E','getComputedStyle(document.querySelector("[data-order=clearAll]")).display'),'none');
+    const snapshot = await inPanel('E','sniperAPI.slotState()');
+    assert.equal(snapshot.selected,'A');
+    assert.equal(snapshot.slots[4].detached,true);
+    const floating = await hosts();
+    assert.equal(floating.length,2);
+    assert.equal(floating.find(w=>w.id!==before[0].id).id,previewBeforeRelease);
+    assert.equal(before[0].children.length,1);
+    assert.deepEqual(floating.find(w=>w.id!==before[0].id).children,before[0].children);
+    const shortcut = shift => app.evaluate(({BaseWindow},shift) => {
+      const panel = BaseWindow.getAllWindows().flatMap(w=>w.contentView.children)
+        .find(v=>v.webContents?.getURL().endsWith('/index.html') && v.webContents.isFocused()).webContents;
+      for (const type of ['keyDown','keyUp']) panel.sendInputEvent({type,keyCode:'F9',modifiers:shift?['shift']:[]});
+    },shift);
+    for (const id of ['D','E']) await inPanel(id,'document.querySelector("#startBtn").click()');
+    await states(rows=>rows[3].busy && rows[4].busy);
+    await inPanel('E','for(let i=0;i<4;i++) document.getElementById("startBtn").click()');
+    await command('A','select','D');
+    await Promise.all([command('D','clearAll'),respond('D','confirm')]);
+    await inPanel('D','sniperAPI.saveCardDetails({number:"4000000000004444",expiry:"1030",cardholder:"Test Two"})');
+    await checkCard('E',nextCard);
+    await inPanel('D','sniperAPI.saveCardDetails({number:"4111111111111111",expiry:"1229",cardholder:"Test One"})');
+    const updatedSchedule = {...schedule,time:'21:32:10'};
+    const setTime = value => inPanel('D','(()=>{const n=document.getElementById("runTime");n.value=' +
+      JSON.stringify(value) + ';n.dispatchEvent(new Event("change"))})()');
+    await setTime(updatedSchedule.time);
+    await checkTimer('E',updatedSchedule);
+    await setTime(schedule.time);
+    await command('D','select','E');
+    const active = await states(rows=>rows[3].busy && rows[4].busy);
+    assert.equal(active[4].runId,1);
+    await shortcut(false);
+    await states(rows=>rows[3].busy && !rows[4].busy);
+    const destination = await app.evaluate(async ({BrowserWindow,BaseWindow}) => {
+      const win = BrowserWindow.getAllWindows()[0], pos = win.getContentBounds();
+      const y = await win.webContents.executeJavaScript('document.getElementById("orderBar").getBoundingClientRect().top');
+      const from = BaseWindow.getAllWindows().find(w=>w.id!==win.id).getContentBounds();
+      return {clientX:pos.x+120-from.x,clientY:pos.y+y+10-from.y};
+    });
+    await command('E','drop',{...point,...destination,runId:1});
+    assert.equal((await inPanel('E','sniperAPI.slotState()')).selected,'E');
+    assert.deepEqual(await hosts(),before);
+    await states(rows=>rows[3].busy);
+    await shortcut(true);
+    await states(rows=>rows.every(s=>!s.busy));
+    await command('E','select','C');
+    await command('C','close','D');
+    await command('C','add'); await waitPanel('D');
+    await checkTimer('D',schedule);
+    await checkCard('D',firstCard);
+    assert.equal(await inPanel('D','Array.from(document.querySelectorAll("#orderTabs [role=tab]"),b=>b.dataset.slot).join("")'),'ABCDE');
+    await command('D','select','C');
+    await command('C','close','E'); await command('C','close','D');
+    for (const [i,id] of ['A','B','C'].entries())
+      await inPanel(id,'orderDraft.apply(' + JSON.stringify(previousDrafts[i]) + ')');
+  });
   await t.test('AI settings propagate on creation, key replacement, toggling, tab selection and deletion', async () => {
     async function checkAll(enabled, model, endpoint) {
       for (const id of ['A','B','C']) {
@@ -277,6 +377,24 @@ test('Electron single window isolates three panels, storefront sessions, visible
     assert.equal(layout.emptyHeight, 0);
     assert.ok(layout.logGap >= 0 && layout.logGap <= 6, 'Unexpected gap before logs: ' + layout.logGap);
   });
+  await t.test('only tabs waiting for CAPTCHA pulse and the animation clears on resume or stop', async () => {
+    const tabs = page.locator('#orderTabs [role=tab]');
+    const animations = phases => tabs.evaluateAll((buttons, phases) => buttons.map((button, i) => {
+      button.dataset.phase = phases[i];
+      return getComputedStyle(button).animationName;
+    }), phases);
+    try {
+      await page.emulateMedia({reducedMotion:'no-preference'});
+      assert.deepEqual(await animations(['captcha','login','captcha']), ['captchaPulse','none','captchaPulse']);
+      assert.deepEqual(await animations(['running','captcha','stopped']), ['none','captchaPulse','none']);
+      assert.deepEqual(await animations(['idle','stopped','manual']), ['none','none','none']);
+      await page.emulateMedia({reducedMotion:'reduce'});
+      assert.deepEqual(await animations(['captcha','captcha','captcha']), ['none','none','none']);
+    } finally {
+      await animations(['idle','idle','idle']);
+      await page.emulateMedia({reducedMotion:null});
+    }
+  });
   await t.test('copy dialog lists each destination separately and cancels with Escape or the secondary button', async () => {
     await command('C','select','A');
     await page.locator('#siteUrl').fill('https://chiikawamarket.jp/');
@@ -303,13 +421,13 @@ test('Electron single window isolates three panels, storefront sessions, visible
     }
     await command('A','select','C');
   });
-  assert.equal(await inPanel('C','document.querySelector("[data-order=add]").disabled'),true);
+  assert.equal(await inPanel('C','document.querySelector("[data-order=add]").disabled'),false);
   assert.equal(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().length),1);
   const tabs = await inPanel('C', `[...document.querySelectorAll('#orderTabs [role=tab]')].map(b => b.textContent.trim())`);
   assert.deepEqual(tabs, ['槽位 A 本機　○ 待命', '槽位 B　○ 待命', '槽位 C　○ 待命']);
   for (const id of ['A','B','C']) {
     assert.equal(await inPanel(id, '!!document.querySelector("#orderIdentity, [data-order=renew]")'), false);
-    assert.equal(await inPanel(id, 'document.querySelector("#cardPopover [data-order=fillCard]").hidden'), true);
+    assert.equal(await inPanel(id, '!document.querySelector("[data-order=fillCard]")'), true);
   }
   const draft = {siteUrl:'http://slot-ui.invalid/products/fixture',items:'Fixture（Ａ）',targetQty:'2'};
   const updated = {...schedule, time:'15:01:02'};
@@ -554,12 +672,12 @@ test('Electron single window isolates three panels, storefront sessions, visible
   }, origin + '/checkout/private'), 'Manually edited');
   const next = {...scheduled, items:['Changed exact title'], siteUrl:origin + '/view-restart'};
   await inPanel('B', 'sniperAPI.start(' + JSON.stringify(next) + ')');
-  await states(rows => rows[1].busy && rows[1].runId === stopped.runId + 1 && !rows[1].atCheckout);
-  assert.equal((await inPanel('B','sniperAPI.getBrowserInfo()')).url, next.siteUrl);
+  await states(rows => rows[1].busy && rows[1].runId === stopped.runId + 1);
+  assert.equal((await inPanel('B','sniperAPI.getBrowserInfo()')).url, origin + '/checkout/private');
   const cookie = await app.evaluate(async ({webContents}, url) => {
     const wc = webContents.getAllWebContents().find(w => w.getURL() === url);
     return (await wc.session.cookies.get({name:'example'}))[0]?.value;
-  }, next.siteUrl);
+  }, origin + '/checkout/private');
   assert.equal(cookie, 'B');
   await inPanel('B','sniperAPI.stop()');
   await states(rows => !rows[1].busy);
@@ -592,7 +710,12 @@ test('Electron single window isolates three panels, storefront sessions, visible
     return (await wc.session.cookies.get({url, name:'example'}))[0]?.value;
   }, origin + '/view-new');
   assert.equal(reopenedCookie, 'B');
+  await inPanel('A','sniperAPI.browserGo(' + JSON.stringify(origin+'/view-A') + ')');
+  await inPanel('C','sniperAPI.browserGo(' + JSON.stringify(origin+'/view-C') + ')');
   await command('B','select','A');
+  // A missing read locks only the requester. Use proven collision here to
+  // exercise the group hold and the existing login audit.
+  evidenceMode = 'shared';
   await app.evaluate(async ({webContents}, url) => {
     await webContents.getAllWebContents().find(w=>w.getURL().endsWith('/view-new')).loadURL(url);
   },origin+'/account/login');
@@ -658,6 +781,145 @@ test('Electron single window isolates three panels, storefront sessions, visible
   await states(rows => rows.length === 2 && slotC(rows).busy && slotC(rows).runId === activeRun);
   await inPanel('C','sniperAPI.stop()');
   await states(rows => !slotC(rows).busy);
+  await t.test('the real open-shop IPC settles verification and releases its operation lock',async () => {
+    await inPanel('C','sniperAPI.openShop(' + JSON.stringify(origin+'/verification-fixture') + ')');
+    await states(rows=>rows.find(s=>s.id==='C').phase==='captcha');
+    await states(rows=>rows.find(s=>s.id==='C').phase==='idle');
+    await inPanel('C','sniperAPI.openShop(' + JSON.stringify(origin+'/after-verification') + ')');
+    let landed = false;
+    for (let i=0;i<40;i++) {
+      const info = await inPanel('C','sniperAPI.getBrowserInfo()');
+      if (info.url.endsWith('/after-verification')) { landed = true; break; }
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    assert.equal(landed,true);
+  });
+  await t.test('checkout retries after a modal, delayed fields and remount, confirms live values and supports manual fill', async () => {
+    const native = 'https://chiikawamarket.jp/checkouts/cn/electron-fixture';
+    const shopPay = 'https://shop.app/checkout/electron-fixture';
+    const pci = 'https://checkout.pci.shopifyinc.com/fixture/';
+    await command('C','select','A'); await command('A','add'); await waitPanel('B');
+    await inPanel('A','sniperAPI.saveCardDetails({number:"4111111111111111",expiry:"1229",cardholder:"Test Only"})');
+    await app.evaluate(({session},{native,shopPay,pci}) => {
+      for (const [slot, route] of [['persist:chiikawa-storefront',shopPay],['persist:chiikawa-storefront-slot-2',native]]) {
+        session.fromPartition(slot).protocol.interceptStringProtocol('https', (request, respond) => {
+          const {url} = request;
+          const htmlResponse = data => respond({data,mimeType:'text/html',charset:'utf-8'});
+          if (url === route) {
+            const fields = url === native ? '<label for="num">カード番号</label><input id="num" disabled><iframe src="' + pci +
+              'expiry-ltr.html"></iframe><label>カードの名義人<input id="holder"></label>' :
+              '<input id="num" autocomplete="cc-number"><input id="holder" autocomplete="cc-name">';
+            const html = '<form onsubmit="document.body.dataset.submitted=1;return false">' + fields +
+              '<label>セキュリティコード<input id="cvv" autocomplete="cc-csc"></label><button>今すぐ支払う</button></form>';
+            const remount = url === native ? '<div role="dialog" aria-modal="true" id="prompt">準備中</div><script>' +
+              'setTimeout(()=>{prompt = document.getElementById("prompt");prompt.remove()},250);' +
+              'const numberField=document.getElementById("num");setTimeout(()=>numberField.disabled=false,550);' +
+              'numberField.addEventListener("input",()=>setTimeout(()=>{' +
+              'const replacement=numberField.cloneNode();replacement.value="";numberField.replaceWith(replacement);' +
+              'document.body.dataset.remounted="1"},80),{once:true});</script>' : '';
+            return htmlResponse(html + remount);
+          }
+          if (url === pci + 'expiry-ltr.html') return htmlResponse('<label>有効期限 (月/年)<input id="expiry"></label>' +
+            '<script>expiry.addEventListener("input",()=>{if(!window.allowExpiry)setTimeout(()=>expiry.value="",70)})</script>');
+          respond({statusCode:404,data:''});
+        });
+      }
+    },{native,shopPay,pci});
+    await command('B','select','A');
+    await inPanel('A','sniperAPI.browserGo(' + JSON.stringify(shopPay) + ')');
+    await states(rows=>rows.find(s=>s.id==='A').phase === 'checkout');
+    assert.equal(await inPanel('A','document.querySelector("#checkoutCardStatus span").textContent'),'已進入 Shop Pay 結帳');
+    assert.equal(await inPanel('A','document.querySelector("[data-order=fillCard]")'),null);
+    await inPanel('A','document.getElementById("cardSettingsBtn").click(); document.getElementById("fillCurrentCardBtn").click()');
+    for (let i=0;i<15;i++) {
+      if (await inPanel('A','document.getElementById("cardSavedStatus").textContent.includes("Shop Pay")')) break;
+      await new Promise(resolve=>setTimeout(resolve,30));
+    }
+    assert.match(await inPanel('A','document.getElementById("cardSavedStatus").textContent'),/Shop Pay/);
+    assert.equal(await app.evaluate(({webContents},url)=>webContents.getAllWebContents().find(w=>w.getURL()===url)
+      .executeJavaScript('document.querySelector("#num").value'),shopPay),'');
+    await command('A','select','B');
+    const run = (await inPanel('B','sniperAPI.slotState()')).slots.find(s=>s.id==='B').runId;
+    await command('B','drop',{id:'B',runId:run,clientX:420,clientY:490});
+    await states(rows=>rows.find(s=>s.id==='B').detached);
+    await inPanel('B','sniperAPI.browserGo(' + JSON.stringify(native) + ')');
+    await states(rows=>rows.find(s=>s.id==='B').phase === 'checkout');
+    assert.equal(await inPanel('B','document.querySelector("[data-order=fillCard]")'),null);
+    let confirmed = false;
+    for (let i=0;i<180;i++) {
+      confirmed = await inPanel('B','document.getElementById("logs").innerText.includes("已自動填入本機保存的卡片欄位（2/3）")');
+      if (confirmed) break;
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    assert.equal(confirmed,true);
+    const inspect = () => app.evaluate(async ({webContents},url)=>{
+      const w = webContents.getAllWebContents().find(p=>p.getURL()===url);
+      const frame = w.mainFrame.framesInSubtree.find(f=>f.url.endsWith('expiry-ltr.html'));
+      return [...await w.executeJavaScript('["num","holder","cvv"].map(id=>document.getElementById(id).value).concat(document.body.dataset.submitted||"")'),
+        await frame.executeJavaScript('document.querySelector("#expiry").value')];
+    },native);
+    assert.deepEqual(await inspect(),['4111111111111111','Test Only','','','']);
+    await app.evaluate(async ({webContents},url)=>{
+      const w = webContents.getAllWebContents().find(w=>w.getURL()===url);
+      const remounted = await w.executeJavaScript('document.body.dataset.remounted');
+      await w.executeJavaScript('document.querySelector("#holder").value="Manual edit"');
+      await w.mainFrame.framesInSubtree.find(f=>f.url.endsWith('expiry-ltr.html'))
+        .executeJavaScript('window.allowExpiry=true');
+      if (remounted !== '1') throw Error('Payment form did not remount');
+    },native);
+    assert.equal(await inPanel('B','!!document.querySelector("#detachedCardTools #cardSettingsBtn")'),true);
+    await inPanel('B','document.getElementById("cardSettingsBtn").click(); document.getElementById("fillCurrentCardBtn").click()');
+    let manual = false;
+    for (let i=0;i<100;i++) {
+      manual = await inPanel('B','document.getElementById("cardSavedStatus").textContent.includes("已填入 1/3 欄")');
+      if (manual) break;
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    assert.equal(manual,true);
+    assert.deepEqual(await inspect(),['4111111111111111','Manual edit','','','12/29']);
+    await command('B','dock');
+    await command('B','select','C'); await command('C','select','B');
+    await app.evaluate(({webContents},url)=>webContents.getAllWebContents().find(w=>w.getURL()===url)
+      .executeJavaScript('document.querySelector("#num").value=""; history.replaceState(null,"","#payment")'),native);
+    await new Promise(resolve=>setTimeout(resolve,350));
+    assert.equal(await app.evaluate(({webContents},url)=>webContents.getAllWebContents().find(w=>w.getURL()===url+'#payment')
+      .executeJavaScript('[document.querySelector("#num").value,document.querySelector("#holder").value].join(":")'),native),':Manual edit');
+    await inPanel('B','sniperAPI.browserGo(' + JSON.stringify(native) + ')');
+    await new Promise(resolve=>setTimeout(resolve,350));
+    assert.deepEqual(await inspect(),['','','','','']);
+  });
+  await t.test('clear all reads B draft and opens its persistent Pocket cart before the delete confirmation', async () => {
+    const pocket = 'https://chiikawa-pocket-goods-store.com';
+    await app.evaluate(async ({session,webContents},pocket) => {
+      const storeSession = session.fromPartition('persist:chiikawa-storefront-slot-2');
+      storeSession.protocol.uninterceptProtocol('https');
+      storeSession.protocol.interceptStringProtocol('https',(request,respond)=>{
+        const body = '<main><div><a href="/products/item/">Fixture</a><input value="2"><button ' +
+          'onclick="document.querySelector(\'main\').textContent=\'カートに商品がありません\'">削除する</button></div></main>' +
+          '<script>localStorage.setItem("app:cartId","gid://shopify/Cart/read-only-then-clear")</script>';
+        respond({statusCode:request.url === pocket + '/cart/' ? 200 : 404,data:body,mimeType:'text/html',charset:'utf-8'});
+      });
+      const store = webContents.getAllWebContents().find(w=>w.session===storeSession);
+      await store.loadURL('about:blank');
+    },pocket);
+    for (const id of ['A','C']) await inPanel(id,'document.getElementById("siteUrl").value=""');
+    await inPanel('B','orderDraft.apply({siteUrl:' + JSON.stringify(pocket + '/pre-registration/') + ',items:"",targetQty:1})');
+    const clearing = command('B','clearAll');
+    const waitPrompt = async mode => {
+      for (let i=0;i<120;i++) {
+        const state = await inPanel('B','(()=>{const p=document.getElementById("orderPrompt");return p.open&&[p.dataset.mode,p.innerText]})()');
+        if (state?.[0] === mode) return state[1];
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      throw Error('Missing cart dialog ' + mode);
+    };
+    assert.match(await waitPrompt('clear'),/槽位 B[\s\S]*將移除全部 2 件/);
+    assert.equal((await inPanel('B','sniperAPI.getBrowserInfo()')).url,pocket + '/cart/');
+    await respond('B','confirm');
+    assert.match(await waitPrompt('result'),/已清空 2 件，重新讀取為 0 件/);
+    await respond('B','confirm');
+    await clearing;
+  });
   assert.equal(cartWrites, 0);
   assert.equal(checkoutSubmissions, 0);
 });
@@ -667,7 +929,7 @@ test('persistent storefront partitions keep separate login cookies across Electr
   const env = {...process.env,HARRISON_TEST_USER_DATA:profile};
   delete env.ELECTRON_RUN_AS_NODE;
   t.after(() => fs.rmSync(profile,{recursive:true,force:true,maxRetries:6,retryDelay:200}));
-  const partitions = ['A','B','C'].map(require('./slot-safety').partitionFor);
+  const partitions = ['A','B','C','D','E'].map(require('./slot-safety').partitionFor);
   for (const seed of [true,false]) {
     const app = await _electron.launch({executablePath:require('electron'),args:[seed ? '.' : 'main.js'],cwd:__dirname,env});
     try {
@@ -696,7 +958,7 @@ test('persistent storefront partitions keep separate login cookies across Electr
         }
         return values;
       },{partitions,seed});
-      assert.deepEqual(values,['0','1','2']);
+      assert.deepEqual(values,['0','1','2','3','4']);
       await panel.evaluate(() => sniperAPI.start({siteUrl:'https://example.invalid/', items:[], targetQty:1}));
       await panel.locator('#logs').getByText('請至少輸入一個商品關鍵字。', {exact:false}).waitFor();
     } finally {await app.close();}

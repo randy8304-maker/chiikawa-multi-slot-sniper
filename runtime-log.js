@@ -45,7 +45,7 @@ function createRuntimeLog(directory) {
   }
 
   async function recentSlotLog(slotId) {
-    if (!['A', 'B', 'C'].includes(slotId)) throw new Error('無效的紀錄槽位。');
+    if (!require('./slot-safety').SLOT_IDS.includes(slotId)) throw new Error('無效的紀錄槽位。');
     await queue;
     let entries;
     try { entries = await fs.readdir(directory, {withFileTypes:true}); }

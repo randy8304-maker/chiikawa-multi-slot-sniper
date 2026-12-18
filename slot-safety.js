@@ -1,13 +1,24 @@
 'use strict';
 
 const { randomBytes, createHmac } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const salt = randomBytes(32);
 const digest = value => createHmac('sha256', salt).update(value).digest('hex');
 
+const SLOT_IDS = Object.freeze(['A', 'B', 'C', 'D', 'E']);
+const STORES = Object.freeze(['chiikawamarket.jp', 'chiikawa-pocket-goods-store.com', 'chiikawamogumogu.shop', 'nagano-market.jp']);
+
 function partitionFor(id) {
-  if (id === 'A') return 'persist:chiikawa-storefront';
-  if (!['B', 'C'].includes(id)) throw new Error('無效槽位');
-  return 'persist:chiikawa-storefront-slot-' + (id === 'B' ? '2' : '3');
+  const index = SLOT_IDS.indexOf(id);
+  if (index < 0) throw new Error('無效槽位');
+  return index === 0 ? 'persist:chiikawa-storefront' : 'persist:chiikawa-storefront-slot-' + (index + 1);
+}
+
+function supportedStore(raw) {
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.port && STORES.includes(merchantKey(url.origin));
+  } catch { return false; }
 }
 
 function loginPage(raw) {
@@ -83,7 +94,7 @@ function canStart(order) {
 }
 
 function canRequestStart(order) {
-  return !order.busy && !order.rechecking && !['login', 'manual', 'captcha'].includes(order.phase);
+  return !order.clearing && !order.busy && !order.rechecking && !['login', 'manual', 'captcha'].includes(order.phase);
 }
 
 function editable(order) {
@@ -93,7 +104,7 @@ function editable(order) {
 function merchantKey(origin) {
   try {
     const host = new URL(origin).hostname.toLowerCase();
-    return ['chiikawamarket.jp','chiikawa-pocket-goods-store.com','chiikawamogumogu.shop','nagano-market.jp']
+    return STORES
       .find(root => host === root || host === 'www.' + root) || new URL(origin).origin;
   } catch { return origin; }
 }
@@ -106,6 +117,45 @@ function cartChanges(before, after) {
   return JSON.stringify(delta.filter(([, quantity]) => quantity !== 0));
 }
 
+// Shopify may replace an anonymous empty cart's token on its first write.
+// A change of both token and contents needs an exact local receipt, not just
+// a different token from the other slots. Never use this for login audits.
+function expectedOwnerChange(state, prior, sample) {
+  if (sample.writeRevision !== prior.writeRevision + 1) return false;
+  if (state.clearing) return prior.count > 0 && sample.count === 0 && !state.pending.length;
+  if (!state.busy || state.blocked || prior.count !== 0 || !state.pending.length) return false;
+  const items = state.pending.map(plan => ({ variant_id:plan.variantId, quantity:plan.quantity }));
+  if (cartEvidence({ items, item_count:sample.count })?.lines === sample.lines) return true;
+  if (!prior.pocketUnbound || !sample.identity || state.pending.length !== 1) return false;
+  const [plan] = state.pending;
+  try {
+    const path = new URL(plan.productUrl).pathname.replace(/\/$/, '');
+    return /^\/products\/[^/]+$/i.test(path) &&
+      cartEvidence({items:[{variant_id:path, quantity:plan.quantity}], item_count:sample.count})?.lines === sample.lines;
+  } catch { return false; }
+}
+
+function stillUnboundEmpty(prior, sample) {
+  return prior.provisionalEmpty && sample.provisionalEmpty && prior.count === 0 && sample.count === 0 &&
+    prior.lines === sample.lines && prior.writeRevision === sample.writeRevision;
+}
+
+function selectCartMerchant(state, origin) {
+  if (!origin) return;
+  const key = merchantKey(origin);
+  if (state.cartMerchant !== key) state.count = null;
+  state.cartMerchant = key;
+  state.stores = new Set([origin]);
+  refreshCartHold(state);
+}
+
+function refreshCartHold(state) {
+  const key = state.pending.length ? merchantKey(state.origin) : state.cartMerchant;
+  state.blocked = state.isolationHolds.get(key)?.reason || '';
+  if (state.blocked && !['login','captcha','manual'].includes(state.phase)) state.phase = 'blocked';
+  else if (!state.blocked && state.phase === 'blocked') state.phase = state.pending.length ? 'pending' : 'idle';
+}
+
 function createCartGuard(peers, closedOrders = () => []) {
   const locks = new Map();
   const suspectedSync = new Map();
@@ -113,7 +163,7 @@ function createCartGuard(peers, closedOrders = () => []) {
     for (const peer of group) peer.pause(reason, origin);
     throw new Error(reason);
   }
-  async function inspect(owner, origin, before = new Map(), { requireIdentity = false, confirmOwnerRotation = false, loginAudit = false } = {}) {
+  async function inspect(owner, origin, before = new Map(), { requireIdentity = false, confirmOwnerRotation = false, loginAudit = false, retryUnavailable = false } = {}) {
     const key = merchantKey(origin);
     const localOrigin = p => [...p.state.stores].find(site => merchantKey(site) === key);
     const group = peers().filter(localOrigin);
@@ -122,8 +172,8 @@ function createCartGuard(peers, closedOrders = () => []) {
     const samples = await Promise.all(group.map(async p => {
       let timeout;
       try {
-        return await Promise.race([p.probe(localOrigin(p)), new Promise(resolve => { timeout = setTimeout(resolve, 4500, null); })]);
-      } catch { return null; } finally { clearTimeout(timeout); }
+        return await Promise.race([p.probe(localOrigin(p)), new Promise(resolve => { timeout = setTimeout(resolve, key === 'chiikawa-pocket-goods-store.com' ? 10000 : 4500, null); })]);
+      } catch (error) { if (error.status === 429) throw error; return null; } finally { clearTimeout(timeout); }
     }));
     const current = peers().filter(localOrigin);
     if (!current.includes(owner) || current.some(p => !group.includes(p)))
@@ -135,7 +185,13 @@ function createCartGuard(peers, closedOrders = () => []) {
     }
     const identities = new Map();
     for (const [peer, sample] of result) {
-      if (!sample?.identity) pause(group, origin, '槽位 ' + peer.state.id + ' 的同店購物車隔離尚未確認。請先在該槽開啟原商店購物車，完成必要登入，再重新核對。');
+      if (key === 'chiikawa-pocket-goods-store.com' && sample?.pocketUnbound &&
+          sample.count === 0 && !sample.identity && !peer.state.pending.length) continue;
+      if (!sample?.identity) {
+        const reason = '槽位 ' + peer.state.id + ' 的同店購物車隔離尚未確認。請先在該槽開啟原商店購物車，完成必要登入，再重新核對。';
+        if (retryUnavailable) throw Object.assign(new Error(reason), {code:'CART_EVIDENCE_UNAVAILABLE', peer:peer.state.id});
+        pause([owner], origin, reason);
+      }
       const other = identities.get(sample.identity);
       if (other) pause(group, origin, '槽位 ' + other.state.id + ' 與 ' + peer.state.id + ' 回傳相同購物車，可能已合車。請先分開兩槽的購物車再啟動。');
       identities.set(sample.identity, peer);
@@ -170,24 +226,26 @@ function createCartGuard(peers, closedOrders = () => []) {
           suspectedSync.set(key, { ids:[result.get(owner).identity, sample.identity], lines:[result.get(owner).lines, sample.lines] });
           pause([owner, peer], origin, '本槽與另一槽 ' + peer.state.id + ' 出現相同的品項數量變化，可能同步。請先分開兩槽購物車。');
         }
-        pause([owner, peer], origin, '另一槽 ' + peer.state.id + ' 的車況在核對期間改變。請待車況穩定後按啟動，程式會重新讀取。');
+        pause([owner, peer], origin, '另一槽 ' + peer.state.id + ' 的車況在核對期間改變（' + prior.count + ' → ' + sample.count + ' 件）。請待車況穩定後按啟動，程式會重新讀取。');
       }
     }
     const previousOwner = before.get(owner), currentOwner = result.get(owner);
     if (confirmOwnerRotation && previousOwner && previousOwner.identity !== currentOwner.identity &&
         sameMembers(before, result) && [...result].every(([peer, sample]) => {
           const prior = before.get(peer);
-          return prior.lines === sample.lines && (peer === owner || prior.identity === sample.identity);
+          if (peer === owner) return prior.lines === sample.lines || expectedOwnerChange(peer.state, prior, sample);
+          return stillUnboundEmpty(prior, sample) ||
+            (prior.lines === sample.lines && prior.identity === sample.identity && prior.writeRevision === sample.writeRevision);
         })) {
-      // The owner's token alone rotated. A second independent read must confirm it.
-      const confirmed = await inspect(owner, origin, result);
+      // Require a second stable observation before advancing the write lease.
+      const confirmed = await inspect(owner, origin, result, {retryUnavailable});
       if (!sameMembers(result, confirmed) || currentOwner.lines !== confirmed.get(owner)?.lines)
         pause(group, origin, '購物車識別更換後車況仍在變動，請再按啟動執行唯讀核對。');
       return confirmed;
     }
     for (const [peer, sample] of result) {
       const prior = before.get(peer);
-      if (prior && prior.identity !== sample.identity)
+      if (prior && prior.identity !== sample.identity && (loginAudit || !stillUnboundEmpty(prior, sample)))
         pause(group, origin, '槽位 ' + peer.state.id + ' 的購物車識別已更換。按啟動可唯讀核對；若每次均更換，請先在該槽確認商店已建立購物車。');
     }
     return result;
@@ -250,19 +308,38 @@ function createCartGuard(peers, closedOrders = () => []) {
     } finally { release(); }
   }
 
-  async function acquire(owner, origin, signal) {
+  async function acquire(owner, origin, signal, { waitForEvidenceMs = 0, onWait } = {}) {
     const release = await lock(origin, signal);
     const checkPending = () => {
       const unresolved = unresolvedPeer(owner, origin);
       if (unresolved) pause([owner], origin, pendingReason(unresolved));
     };
-    try {
-      checkPending();
-      let samples = await inspect(owner, origin);
-      signal.throwIfAborted();
-      return { release, async check() {
+    async function stableRead(before, options) {
+      const deadline = Date.now() + waitForEvidenceMs;
+      let announced = false;
+      for (;;) {
+        signal.throwIfAborted();
         checkPending();
-        const next = await inspect(owner, origin, samples, { confirmOwnerRotation: true });
+        try {
+          const result = await inspect(owner, origin, before, { ...options, retryUnavailable: waitForEvidenceMs > 0 });
+          signal.throwIfAborted();
+          return result;
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error.code !== 'CART_EVIDENCE_UNAVAILABLE') throw error;
+          if (Date.now() >= deadline) pause([owner], origin, error.message);
+          if (!announced) {
+            onWait?.(error.peer);
+            announced = true;
+          }
+          await delay(Math.min(450, Math.max(0, deadline - Date.now())), undefined, {signal});
+        }
+      }
+    }
+    try {
+      let samples = await stableRead();
+      return { release, async check() {
+        const next = await stableRead(samples, {confirmOwnerRotation:true});
         if ([...next.keys()].some(peer => !samples.has(peer)))
           pause([...next.keys()], origin, '購物車操作期間新增同店槽位，請重新核對隔離狀態。');
         samples = next;
@@ -276,4 +353,4 @@ function createCartGuard(peers, closedOrders = () => []) {
   } };
 }
 
-module.exports = { partitionFor, loginPage, visibleLoginWall, shareableUrl, cartEvidence, newOrderState, canStart, canRequestStart, editable, merchantKey, createCartGuard, recordDispatch, settleDispatch };
+module.exports = { selectCartMerchant, refreshCartHold, SLOT_IDS, supportedStore, partitionFor, loginPage, visibleLoginWall, shareableUrl, cartEvidence, newOrderState, canStart, canRequestStart, editable, merchantKey, createCartGuard, recordDispatch, settleDispatch };

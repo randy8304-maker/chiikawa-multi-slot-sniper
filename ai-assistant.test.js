@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createAiAssistant, cleanCandidate, DEFAULT_ENDPOINT, DEFAULT_MODEL, inferProvider, GEMINI_ENDPOINT, GEMINI_MODEL } = require('./ai-assistant');
+const { createAiAssistant, createInteractionRecovery, cleanCandidate, DEFAULT_ENDPOINT, DEFAULT_MODEL, inferProvider, GEMINI_ENDPOINT, GEMINI_MODEL } = require('./ai-assistant');
 
 function fakeStorage() {
   return {
@@ -291,4 +291,55 @@ test('multimodal rescue exports only selected public fields and drops replies af
   assistant.setEnabled(false);
   finish({ok:true,json:async()=>({choices:[{message:{content:'{"candidateIndex":0,"searchQueries":[]}'}}]})});
   assert.deepEqual(await pending,{ok:false,reason:'AI 設定已變更，已捨棄舊回覆。'});
+});
+
+test('interaction advice transmits only a known issue and rejects coordinates or arbitrary actions', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-control-'));
+  t.after(() => fs.rmSync(dir, {recursive:true,force:true}));
+  const filePath = path.join(dir,'ai.enc');
+  let reply = 'end', calls = 0;
+  const assistant = createAiAssistant({filePath,safeStorage:fakeStorage(),fetchImpl:async (url, req) => {
+    ++calls;
+    assert.equal(url,DEFAULT_ENDPOINT);
+    assert.deepEqual(JSON.parse(JSON.parse(req.body).messages[1].content),
+      {issue:'not-reachable',choices:['start','end','manual']});
+    return response({action:reply});
+  }});
+  seed(assistant,filePath);
+  assert.equal(await assistant.adviseInteraction('not-reachable'),'end');
+  reply = 'click';
+  assert.equal(await assistant.adviseInteraction('not-reachable'),'manual');
+  assert.equal(await assistant.adviseInteraction('captcha'),'manual');
+  assert.equal(calls,2);
+});
+
+test('per-run interaction allowance, challenge handoff, stale responses, cancellation and hard deadline', async () => {
+  let enabled = true, current = true, captcha = true, attempts = 0;
+  const assistant = {isEnabled:()=>enabled, adviseInteraction:async ()=>'reread'};
+  const controller = new AbortController();
+  const params = {assistant, issue:'not-ready', signal:controller.signal, current:()=>current,
+    inspect:async ()=>({isCaptcha:captcha}), onAttempt:()=>++attempts};
+  const gate = createInteractionRecovery();
+  assert.equal(await gate(params),'captcha');
+  enabled = false;
+  assert.equal(await gate(params),'off');
+  assert.equal(attempts,0);
+  enabled = true;
+  captcha = false;
+  assert.equal(await gate(params),'reread');
+  assert.equal(await gate(params),'manual');
+  assert.equal(attempts,1);
+  assistant.adviseInteraction = async () => { captcha = true; return 'reread'; };
+  assert.equal(await createInteractionRecovery()(params),'captcha');
+  captcha = false;
+  assistant.adviseInteraction = async () => { current = false; return 'start'; };
+  assert.equal(await createInteractionRecovery()(params),'manual');
+  current = true;
+  assistant.adviseInteraction = () => new Promise(()=>{});
+  const start = Date.now();
+  assert.equal(await createInteractionRecovery()(params),'manual');
+  assert.ok(Date.now()-start < 4800);
+  const pending = createInteractionRecovery()(params);
+  controller.abort();
+  assert.equal(await pending,'manual');
 });

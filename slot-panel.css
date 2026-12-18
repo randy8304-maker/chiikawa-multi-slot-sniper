@@ -44,7 +44,21 @@
 #orderNotice:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--amber); }
 #orderTabs [data-phase=running] { color: #55e2ee; }
 #orderTabs [data-phase=cart] { color: #6ee7b7; }
-#orderTabs :is([data-phase=captcha],[data-phase=manual],[data-phase=login],[data-phase=blocked],[data-phase=pending]) { color: #ffd17a; }
+#orderTabs :is([data-phase=manual],[data-phase=login],[data-phase=blocked],[data-phase=pending]) { color: #ffd17a; }
+#orderTabs [role=tab][data-phase=captcha] {
+  color: #fff1c4;
+  background-color: #894000;
+  border-color: #ffb33d;
+  animation: captchaPulse 1.4s ease-in-out infinite;
+}
+#orderTabs [data-phase=captcha][aria-selected=true] { border-bottom-color: #26d3e3; }
+@keyframes captchaPulse {
+  0%, 100% { background-color: #42250c; box-shadow: 0 0 0 transparent; }
+  50% { background-color: #a44900; box-shadow: 0 0 8px #ffa51f99, inset 0 0 0 1px #ffc658; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #orderTabs [role=tab][data-phase=captcha] { animation: none; }
+}
 #orderTabs [data-phase=checkout] { color: #ccb5ff; }
 #orderTabs :is([data-phase=stopped],[data-phase=error]) { color: #ffa4a4; }
 #orderPrompt {
@@ -84,3 +98,31 @@
 #orderPrompt button:hover { filter: brightness(1.12); }
 #orderPrompt button:focus-visible { outline: 2px solid #a5f3fc; outline-offset: 2px; }
 #orderPrompt::backdrop { background: #020617aa; }
+
+#orderBar [hidden], #orderPrompt button[hidden] { display:none; }
+#orderTabs [role=tab]:not([data-slot=A],[data-floating=other]) { cursor:grab; user-select:none; touch-action:none; }
+#orderTabs [role=tab].dragging { cursor:grabbing; outline:2px solid var(--cyan); }
+#orderBar [data-order=dock] { color:var(--cyan); background:#142634; border:1px solid #375364; }
+#orderBar [data-order=clearAll] { color:#ffb3ad; }
+#orderPrompt[data-mode=clear] button[value=confirm] { color:#fff; background:#ae3030; }
+#orderPrompt li span { overflow-wrap:anywhere; }
+
+#orderTraffic { color: #a4b4c9; margin-left: auto; }
+.slot-detached > header,
+.slot-detached #ordersFooter,
+.slot-detached #orderTraffic,
+.slot-detached #orderBar :is([data-order=copy], [data-order=startAll], [data-order=stopAll], [data-order=clearAll], [data-order=close]),
+.slot-detached #stopBtn { display: none; }
+#orderBar.dock-target {
+  background: #17394a;
+  box-shadow: inset 0 -3px var(--cyan);
+}
+#orderBar { transition: background-color 110ms, box-shadow 110ms; }
+@media (prefers-reduced-motion: reduce) {
+  #orderBar { transition: none; }
+}
+
+#checkoutCardStatus:not([hidden]) { display:flex; align-items:center; gap:6px; font-size:12px; color:#c7ddff; }
+
+.slot-detached #orderBar { position:relative; z-index:3; }
+.slot-detached #cardPopover { top:calc(100% + 4px); left:12px; width:min(306px, calc(100vw - 24px)); }

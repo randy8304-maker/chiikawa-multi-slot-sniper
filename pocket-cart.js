@@ -116,18 +116,23 @@ async function dismissProductDialog(zoom, activate) {
 // Re-read the live control during hydration. Preparing a point never sends the add.
 async function prepareAddTarget(findButton, validProduct, validQuantity, preparePoint, timeoutMs = 1200) {
   const deadline = Date.now() + timeoutMs;
+  let issue;
   do {
+    issue = undefined;
     if (!validProduct()) return { ok: false, reason: '商品頁完整名稱或網址已改變，已取消點擊' };
     const button = findButton();
     if (button && validQuantity(button)) {
       const stillMatches = () => validProduct() && findButton() === button && validQuantity(button);
       const target = await preparePoint(button, stillMatches);
-      if (target.ok && stillMatches()) return target;
+      if (stillMatches()) {
+        if (target.ok) return target;
+        issue = target.issue;
+      }
     }
     if (Date.now() >= deadline) break;
     await new Promise(resolve => setTimeout(resolve, 80));
   } while (Date.now() <= deadline);
-  return { ok: false, reason: '加購按鈕、遮擋狀態或件數未穩定，沒有送出商品' };
+  return { ok: false, issue, reason: '加購按鈕、遮擋狀態或件數未穩定，沒有送出商品' };
 }
 
 function matchingQuantity(items, plan) {

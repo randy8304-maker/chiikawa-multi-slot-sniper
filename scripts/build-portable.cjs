@@ -15,7 +15,7 @@ const filename = `ShoppingHelper-v${version}-windows-x64.zip`;
 try {
   fs.mkdirSync(appDir);
   for (const file of ['start.bat', 'PORTABLE-README.txt', 'package.json', 'index.html', 'main.js', 'preload.js',
-    'slot-manager.js', 'slot-safety.js', 'pocket-isolation.js', 'slot-panel.js', 'slot-panel.css',
+    'slot-manager.js', 'slot-windows.js', 'cart-clear.js', 'slot-safety.js', 'pocket-isolation.js', 'slot-panel.js', 'slot-panel.css',
     'server.js', 'ai-assistant.js', 'discord-error-reporter.js', 'runtime-log.js', 'sound-pack.js', 'url-bookmarks.js',
     'product-match.js', 'retry-policy.js', 'nagano-market.js', 'pocket-cart.js', 'store-interaction.js', 'zoom-popover.js', 'zoom-popover.html', 'zoom-popover-preload.js']) {
     fs.copyFileSync(path.join(root, file), path.join(appDir, file));

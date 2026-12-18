@@ -3,6 +3,22 @@
 const { sameProductTitle } = require('./product-match');
 const { isNaganoMarketHost, isNaganoMarketCartPage, isNaganoMarketTermsCheckbox, isNaganoMarketCheckoutControl } = require('./nagano-market');
 
+function inspectStoreVerification(loginWallVisible) {
+  const title = document.title || '';
+  const url = location.href;
+  const text = (document.body?.innerText || '').slice(0, 12000);
+  const haystack = (title + '\n' + url + '\n' + text).normalize('NFKC').toLocaleLowerCase();
+  const hasChallengeToken = Array.from(document.querySelectorAll('textarea[name="g-recaptcha-response"],textarea[name="h-captcha-response"],input[name="cf-turnstile-response"]'))
+    .some((field) => String(field.value || '').trim().length >= 20);
+  const providerFrame = Array.from(document.querySelectorAll('iframe[src]')).some((frame) => /recaptcha|hcaptcha|turnstile|challenge-platform/i.test(frame.src || ''));
+  const widget = Boolean(document.querySelector('.g-recaptcha,[data-sitekey],.h-captcha,[data-hcaptcha-widget-id],.cf-turnstile,[data-turnstile-sitekey]'));
+  const challengeText = /captcha.{0,50}(?:solve|解決|解いて|続行|continue)|(?:solve|解決).{0,50}captcha|verify.{0,40}(?:human|人間)|human.{0,30}verification|私は人間|私はロボットではありません|人間であることを確認|画像認証|驗證碼|驗證您是人類/i.test(haystack);
+  const challengeRoute = /captcha|challenge|verify-human|checkpoint/i.test(new URL(url).pathname + ' ' + new URL(url).hostname);
+  const browserVerification = /^verify your browser[.!…]?$/i.test(title.trim());
+  const isCaptcha = browserVerification || !hasChallengeToken && (challengeText || providerFrame || widget || challengeRoute);
+  return { isCaptcha, loginWall: !isCaptcha && loginWallVisible(), title, url, excerpt: isCaptcha ? text.slice(0, 180) : '' };
+}
+
 function terminalPage(rawUrl) {
   try {
     const { hostname, pathname } = new URL(rawUrl);
@@ -12,10 +28,102 @@ function terminalPage(rawUrl) {
   return '';
 }
 
+function checkoutCardRoute(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port) return '';
+    if (url.origin === 'https://shop.app' && /^\/checkout(?:\/|$)/.test(url.pathname)) return 'shop-pay';
+    if (require('./pocket-isolation').pocketCheckout(url.href)) return 'native';
+    if (require('./slot-safety').supportedStore(url.href) &&
+        /^\/(?:[a-z]{2}(?:-[a-z]{2,4})?\/)?checkouts?\/[^/]+/i.test(url.pathname)) return 'native';
+  } catch { /* No checkout document. */ }
+  return '';
+}
+
+function nativeCheckoutIdentity(rawUrl) {
+  if (checkoutCardRoute(rawUrl) !== 'native') return '';
+  const {origin, pathname} = new URL(rawUrl);
+  const path = pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2,4})?\/)?(?:checkouts?|cart\/c)\/(.+)$/i);
+  if (!path) return '';
+  const parts = path[1].split('/').filter(Boolean);
+  if (parts.length > 1 && /^[a-z]{2}(?:-[a-z]{2,4})?$/i.test(parts[0])) parts.shift();
+  return parts[0] ? origin + '/' + parts[0] : '';
+}
+
+function pciCardField(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    if (url.origin !== 'https://checkout.pci.shopifyinc.com' || url.username || url.password) return '';
+    const kind = /\/(number|expiry|name)(?:-(?:ltr|rtl))?\.html$/i.exec(url.pathname)?.[1]?.toLowerCase();
+    return kind === 'name' ? 'cardholder' : kind || '';
+  } catch { return ''; }
+}
+
+function confirmedCheckoutCardFields(previous, latest, writes) {
+  let filled = 0, preserved = 0;
+  for (const [kind, status] of latest) {
+    if (previous.get(kind) !== status) continue;
+    if (status === 'matching' && writes.has(kind)) filled++;
+    else if (status === 'matching' || status === 'preserved') preserved++;
+  }
+  return {filled, preserved};
+}
+
+function checkoutCardVisibility(expectedUrl) {
+  if (location.href !== expectedUrl) return null;
+  const visible = node => !node.closest('[hidden],[inert],[aria-hidden="true"]') &&
+    node.getClientRects().length > 0 && node.checkVisibility({checkVisibilityCSS:true,checkOpacity:true});
+  // Leave visible challenges and modal prompts untouched. Fields below the
+  // fold are okay, but hidden or superseded PCI frames are not.
+  if ([...document.querySelectorAll('dialog[open],[role="dialog"][aria-modal="true"]')].some(visible)) return null;
+  return [...document.querySelectorAll('iframe[src]')].filter(visible).map(frame => frame.src);
+}
+
+// This function runs in the exact checkout document or PCI frame selected by
+// the main process. Return a status only and leave prefilled fields alone.
+function applyCheckoutCardField(expectedUrl, kind, value, pci, deadline, write) {
+  if (location.href !== expectedUrl || Date.now() >= deadline) return '';
+  const normalize = text => (text || '').normalize('NFKC').trim().replace(/\s+/g, ' ');
+  const classify = field => {
+    const autocomplete = normalize(field.autocomplete).toLowerCase().split(' ').at(-1);
+    const labels = [...(field.labels || [])].map(label => label.textContent);
+    const named = (field.getAttribute('aria-labelledby') || '').split(/\s+/)
+      .map(id => document.getElementById(id)?.textContent).filter(Boolean);
+    const hints = [...labels, ...named, field.getAttribute('aria-label'), field.placeholder]
+      .map(text => normalize(text).replace(/\s*[*＊]$/, ''));
+    const identity = (field.id + ' ' + field.name).toLowerCase();
+    if (autocomplete === 'cc-csc' || /cvv|cvc|security.?code|verification.?value|cc.?csc/i.test(identity) ||
+        hints.some(hint => /セキュリティ\s*コード|暗証番号|security\s*code|\b(?:cvv|cvc|csc)\b/i.test(hint))) return 'protected';
+    const matches = new Set();
+    if (autocomplete === 'cc-number' || hints.some(h => /^(?:カード番号|クレジットカード番号|card number)[*＊]?$/i.test(h))) matches.add('number');
+    if (autocomplete === 'cc-exp' || hints.some(h => /^(?:有効期限(?:\s*\(月\s*\/\s*年\))?|expiration date(?:\s*\(mm\s*\/\s*yy\))?|mm\s*\/\s*yy)[*＊]?$/i.test(h))) matches.add('expiry');
+    if (autocomplete === 'cc-name' || hints.some(h => /^(?:カード(?:の)?名義人(?:氏名)?|カード名義|name on card|cardholder name)[*＊]?$/i.test(h))) matches.add('cardholder');
+    if (autocomplete.startsWith('cc-') && matches.size === 0) return 'protected';
+    return matches.size === 1 ? [...matches][0] : matches.size > 1 || (autocomplete && !['on','off'].includes(autocomplete)) ? 'protected' : '';
+  };
+
+  const fields = [...document.querySelectorAll('input')].filter(field =>
+    ['text','tel'].includes(field.type) && !field.matches(':disabled,[readonly]') &&
+    !field.closest('[inert],[hidden],[aria-hidden="true"]') &&
+    field.checkVisibility({checkVisibilityCSS:true,checkOpacity:true}) && field.getClientRects().length > 0);
+  const identified = fields.filter(field => classify(field) === kind);
+  const field = identified.length === 1 ? identified[0] :
+    pci && fields.length === 1 && classify(fields[0]) === '' ? fields[0] : null;
+  if (!field) return '';
+  const comparable = v => kind === 'cardholder' ? v : v.replace(/[\s/-]/g, '');
+  if (field.value.trim()) return comparable(field.value) === comparable(value) ? 'matching' : 'preserved';
+  if (!write) return 'empty';
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  setter.call(field, value);
+  field.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'insertText', data:value}));
+  field.dispatchEvent(new Event('change', {bubbles:true}));
+  return 'dispatched';
+}
+
 // Executed in the top storefront document. DOM rectangles and hit tests use
 // CSS pixels. Only the point sent to WebContents uses view-local DIPs.
 async function prepareStoreButton(button, zoom, auxiliary = false, background = false, beforeClick = null, consentBox = null, alignment = 'center') {
-  const blocked = { ok: false, reason: '加購按鈕不在可操作區域、已停用或被遮住，沒有送出商品' };
+  const blocked = { ok: false, issue: 'not-reachable', reason: '加購按鈕不在可操作區域、已停用或被遮住，沒有送出商品' };
   if (!button || button.ownerDocument !== document || !Number.isFinite(zoom) || zoom <= 0) return blocked;
   button.scrollIntoView({ block: alignment, inline: 'center', behavior: 'instant' });
   button.focus({ preventScroll: true });
@@ -79,18 +187,72 @@ async function prepareStoreButton(button, zoom, auxiliary = false, background = 
         delete window[guardName];
         return await painted() && hits(point) && (!beforeClick || beforeClick());
       };
-      return { ok: true, point };
+      if (!consentBox) {
+        window.__sniperActivatePocketAdd = (expectedUrl, expires) => {
+          delete window.__sniperActivatePocketAdd;
+          delete window[guardName];
+          if (Date.now() >= expires || location.href !== expectedUrl ||
+              location.origin !== 'https://chiikawa-pocket-goods-store.com' ||
+              !location.pathname.startsWith('/products/') || !hits(point) || (beforeClick && !beforeClick())) return false;
+          button.click();
+          return true;
+        };
+      }
+      return { ok:true, point };
     }
   }
   return blocked;
 }
 
-async function dispatchStoreClick(contents, target, url, zoom, stopped, onDispatch, consent = false) {
+// Only the alignment comes from AI. Resolve a unique, enabled add control and
+// repeat the same local checks immediately before Electron's native click.
+async function prepareRecoveredAddPoint(plan, alignment, zoom, background, prepare, notices, verification) {
+  const failed = {ok:false, reason:'無法唯一核對可操作的加購按鈕，請手動確認。'};
+  if (!['start','end','center'].includes(alignment) || !plan.pointAttempt) return failed;
+  function locate() {
+    if (location.href !== plan.url || !/^\/(?:[a-z]{2}\/)?products?\/[^/]+\/?$/.test(location.pathname)) return null;
+    const page = verification();
+    if (page.isCaptcha || page.loginWall) return null;
+    const root = document.querySelector('main, [role="main"]');
+    if (!root || root.querySelector('h1')?.textContent.trim() !== plan.title.trim()) return null;
+    const fieldsNow = notices('product');
+    if (fieldsNow.some(field => !field.checked) || plan.consentKeys.some(key => !fieldsNow.some(field => field.key === key))) return null;
+    const controls = [...root.querySelectorAll('button,input[type=submit]')].filter(el => {
+      const label = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
+      return el.checkVisibility() && /^(カートに入れる|カートに追加|add to cart|add to bag|加入購物車)$/i.test(label);
+    });
+    if (controls.length !== 1) return null;
+    const button = controls[0], form = button.form;
+    if (button.__sniperAddAttempt !== plan.pointAttempt) return null;
+    if (form) {
+      const action = new URL(button.getAttribute('formaction') || form.action, location.href);
+      if (action.origin !== location.origin || !/\/cart\/add(?:\.js)?\/?$/.test(action.pathname)) return null;
+    } else if (location.hostname !== 'chiikawa-pocket-goods-store.com') return null;
+    if (plan.variant && form?.querySelector('[name=id]')?.value !== plan.variant) return null;
+    const fields = (form || root).querySelectorAll('[name=quantity], input[type=number], input[inputmode=numeric]');
+    if ((!fields.length && plan.quantity !== 1) || [...fields].some(el => el.value !== String(plan.quantity))) return null;
+    return button;
+  }
+  const button = locate();
+  if (!button) return failed;
+  return prepare(button, zoom, false, background, () => locate() === button, null, alignment);
+}
+
+async function dispatchStoreClick(contents, target, url, zoom, stopped, onDispatch, consent = false, pocket = false) {
   if (!target.ok) return target;
   const valid = () => !stopped() && !contents.isDestroyed() && !contents.isLoadingMainFrame() &&
     contents.getURL() === url && (!terminalPage(url) || (consent && terminalPage(url) === 'cart')) && contents.getZoomFactor() === zoom;
   const cancelled = { ok: false, reason: '頁面、縮放或按鈕位置已改變，沒有送出商品' };
   if (!valid()) return cancelled;
+  if (pocket && !consent) {
+    // Activate the already validated product button inside its bound view.
+    // Mouse events sent to a parked WebContents can be dropped silently.
+    const code = 'window.__sniperActivatePocketAdd?.(' + JSON.stringify(url) + ',' + (Date.now() + 600) + ')';
+    onDispatch?.();
+    const activated = await contents.mainFrame.executeJavaScript(code).catch(() => false);
+    return activated ? {...target, submitMode:'scoped-button'} :
+      {ok:false, reason:'口袋商店按鈕未回報觸發，請唯讀核對。本次不會重送。'};
+  }
   contents.sendInputEvent({ type: 'mouseMove', ...target.point });
   const hit = consent ? await contents.mainFrame.executeJavaScript('window.__sniperCheckConsentPoint?.()').catch(() => false) :
     await contents.executeJavaScript('window.__sniperCheckAddPoint?.()').catch(() => false);
@@ -157,6 +319,20 @@ function readConsentFields(mode, siteTerms = () => false) {
   return fields;
 }
 
+// The Japanese storefront presents a LINE promotion inside a zero-sized
+// shadow host. Only dismiss its dedicated close button, never a login form.
+function marketPromoClose(doc, origin) {
+  if (origin !== 'https://chiikawamarket.jp') return null;
+  for (const host of doc.querySelectorAll('body > div')) {
+    const dialog = host.shadowRoot?.querySelector('[role="dialog"]');
+    if (!dialog || dialog.querySelector('iframe,form,input') ||
+        dialog.querySelector('a')?.href !== origin + '/pages/lineid') continue;
+    const buttons = dialog.querySelectorAll('button');
+    if (buttons.length === 1 && buttons[0].getAttribute('aria-label') === '閉じる') return buttons[0];
+  }
+  return null;
+}
+
 function consentDocumentTools(url, title) {
   const cart = title === undefined;
   return `
@@ -195,6 +371,7 @@ async function confirmStoreConsents(contents, {url, title, expected = [], reread
   const tools = consentDocumentTools(url, title);
   const sent = new Map();
   let previousReady = false;
+  let promoDismissed = false;
   let reason = '條款欄位尚未回讀';
   let attempt = 0;
   const current = () => active() && !contents.isDestroyed() && contents.getURL() === url &&
@@ -205,6 +382,13 @@ async function confirmStoreConsents(contents, {url, title, expected = [], reread
     const result = await contents.mainFrame.executeJavaScript(`(async () => {
       ${tools}
       if (!samePage()) return {stale:true};
+      const promo = ${marketPromoClose.toString()};
+      const close = ${title !== undefined} && promo(document, location.origin);
+      if (close) {
+        const valid = () => samePage() && close.isConnected && close === promo(document, location.origin);
+        const hit = !${promoDismissed} && await (${prepareStoreButton.toString()})(close, ${zoom}, true, true, valid);
+        return {dismissed:hit?.ok, reason:'等待 LINE 宣傳視窗關閉'};
+      }
       const live = fields();
       const expected = ${JSON.stringify(expected)};
       if (confirmed(live, expected)) return {ready:true, keys:live.map(f => f.key)};
@@ -229,6 +413,7 @@ async function confirmStoreConsents(contents, {url, title, expected = [], reread
       }
       return {reason:live.length ? '已點選條款，尚未回讀到已勾選狀態' : '條款正在重繪，尚未回讀到原欄位'};
     })()`);
+    if (result.dismissed) promoDismissed = true;
     if (result.stale || !current()) return {ok:false, reason:'頁面或商品名稱已變更'};
     const known = expected.length;
     if (result.keys) expected = includeConsentKeys(expected, result.keys);
@@ -254,12 +439,14 @@ async function waitForConsentedProduct({product, expected, active, inspect, reco
   let rechecked = false;
   let reportedDelay = false;
   let reason = '商品頁尚未就緒';
+  let buttonOnly = false;
   function guard() {
     if (!active()) throw new Error('頁面或流程已切換，未送出此品項。');
   }
   do {
     guard();
     let fresh;
+    buttonOnly = false;
     try {
       fresh = await inspect();
     } catch (error) {
@@ -288,6 +475,7 @@ async function waitForConsentedProduct({product, expected, active, inspect, reco
       } else if (fresh.buttonText && !fresh.buttonDisabled) {
         return fresh;
       } else {
+        buttonOnly = true;
         reason = fresh.buttonText ? '商品注意事項已勾選，但加購按鈕仍停用' : '商品注意事項已勾選，但尚未讀到加購按鈕';
       }
     }
@@ -299,7 +487,7 @@ async function waitForConsentedProduct({product, expected, active, inspect, reco
     if (remaining <= 0) break;
     if (!await wait(Math.min(reportedDelay ? 350 : 150, remaining))) throw new Error('已停止，未送出此品項。');
   } while (Date.now() <= deadline);
-  throw Object.assign(new Error(reason + '；回讀逾時，未送出此品項。'), {code:'NOTICE_UNCONFIRMED'});
+  throw Object.assign(new Error(reason + '；回讀逾時，未送出此品項。'), {code:'NOTICE_UNCONFIRMED', buttonOnly, expected});
 }
 
 async function advanceCartToCheckout(contents, active, onConfirmed, allowNative) {
@@ -433,4 +621,4 @@ async function loadStoreDocument(contents, url, stopped) {
   }
 }
 
-module.exports = { advanceCartToCheckout, cartTermsConfirmed, includeConsentKeys, readConsentFields, storefrontProductTitle, confirmStoreConsents, waitForConsentedProduct, loadStoreDocument, terminalPage, prepareStoreButton, dispatchStoreClick, requiredCartQuantity, cartItemMatchesExpected, newCartSignal };
+module.exports = { checkoutCardRoute, nativeCheckoutIdentity, pciCardField, applyCheckoutCardField, checkoutCardVisibility, confirmedCheckoutCardFields, marketPromoClose, inspectStoreVerification, prepareRecoveredAddPoint, advanceCartToCheckout, cartTermsConfirmed, includeConsentKeys, readConsentFields, storefrontProductTitle, confirmStoreConsents, waitForConsentedProduct, loadStoreDocument, terminalPage, prepareStoreButton, dispatchStoreClick, requiredCartQuantity, cartItemMatchesExpected, newCartSignal };
